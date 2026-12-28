@@ -5,6 +5,7 @@ import android.opengl.GLES30
 import android.opengl.GLSurfaceView
 import android.opengl.GLUtils
 import android.opengl.Matrix
+import com.example.linkpoint.protocol.AvatarTextureIndex
 import com.example.linkpoint.protocol.DecodedMeshAsset
 import com.example.linkpoint.protocol.DecodedSubmesh
 import com.example.linkpoint.protocol.SlBinaryParsers
@@ -1172,6 +1173,14 @@ class LinkpointGlRenderer(
                 if (av.bakedHairTextureId != null && gpuTextureCache.containsKey(av.bakedHairTextureId)) {
                     buildHeadModelMatrix()
                     drawClassicMeshWithCurrentModel(avatarHairCapMesh, COLOR_WHITE, av.bakedHairTextureId)
+            // 1. Sculpted Organic Classic Humanoid Base (only draws zones NOT covered by loaded rigged meshes)
+            val avBakes = av.effectiveBakedTextures()
+                drawClassicPart(avatarLowerMesh, torsoS, torsoS, hScale * legS, AVATAR_PANTS_COLOR, avBakes[AvatarTextureIndex.LowerBaked])
+                drawClassicPart(avatarUpperMesh, torsoS, shoulderS, hScale, av.shirtColor, avBakes[AvatarTextureIndex.UpperBaked])
+                drawClassicPart(avatarHeadMesh, headS, headS, hScale * headS, AVATAR_SKIN_COLOR, avBakes[AvatarTextureIndex.HeadBaked])
+                val hairBake = avBakes[AvatarTextureIndex.HairBaked]
+                if (hairBake != null && gpuTextureCache.containsKey(hairBake)) {
+                    drawClassicPart(avatarHairCapMesh, headS, headS, hScale * headS, COLOR_WHITE, hairBake)
                 }
             }
 
@@ -1206,6 +1215,15 @@ class LinkpointGlRenderer(
                         bindTextureCached(faceTex, primLocs.uUseTex)
                         uploadMaterialUniforms(att.materialForFace(faceIdx), att.isFullbright)
                         GLES30.glUniform4f(primLocs.uColor, faceCol.r, faceCol.g, faceCol.b, faceCol.a)
+                        val isBomFace = AvatarTextureIndex.isBomMagicTexture(faceTex)
+                        val resolvedTex = if (isBomFace) av.resolveAttachmentFaceTexture(faceTex) else faceTex
+                        val textured = bindTextureCached(resolvedTex, primLocs.uUseTex)
+                        val effectiveCol = when {
+                            isBomFace && textured -> COLOR_WHITE
+                            isBomFace -> AVATAR_SKIN_COLOR
+                            else -> faceCol
+                        }
+                        GLES30.glUniform4f(primLocs.uColor, effectiveCol.r, effectiveCol.g, effectiveCol.b, effectiveCol.a)
                         drawGpuMesh(primLocs.aPos, primLocs.aNormal, primLocs.aUv, submesh)
                     }
                 } else {
@@ -1220,6 +1238,15 @@ class LinkpointGlRenderer(
                     bindTextureCached(att.defaultTextureId, primLocs.uUseTex)
                     uploadMaterialUniforms(att.materialForFace(0), att.isFullbright)
                     GLES30.glUniform4f(primLocs.uColor, att.color.r, att.color.g, att.color.b, att.color.a)
+                    val isBomFace = AvatarTextureIndex.isBomMagicTexture(att.defaultTextureId)
+                    val resolvedTex = if (isBomFace) av.resolveAttachmentFaceTexture(att.defaultTextureId) else att.defaultTextureId
+                    val textured = bindTextureCached(resolvedTex, primLocs.uUseTex)
+                    val effectiveCol = when {
+                        isBomFace && textured -> COLOR_WHITE
+                        isBomFace -> AVATAR_SKIN_COLOR
+                        else -> att.color
+                    }
+                    GLES30.glUniform4f(primLocs.uColor, effectiveCol.r, effectiveCol.g, effectiveCol.b, effectiveCol.a)
                     drawGpuMesh(primLocs.aPos, primLocs.aNormal, primLocs.aUv, fallbackMesh)
                 }
             }

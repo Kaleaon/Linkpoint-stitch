@@ -20,7 +20,9 @@ import com.example.linkpoint.designsystem.JoystickSide
 import com.example.linkpoint.designsystem.PersonalDesignState
 import com.example.linkpoint.designsystem.TelemetryPosition
 import com.example.linkpoint.designsystem.UiDensity
+import com.example.linkpoint.protocol.AisLinkRequest
 import com.example.linkpoint.protocol.AssetStreamEvent
+import com.example.linkpoint.protocol.AvatarTextureIndex
 import com.example.linkpoint.protocol.CapabilityManager
 import com.example.linkpoint.protocol.CapsAttachmentTransform
 import com.example.linkpoint.protocol.CapsEvent
@@ -32,8 +34,15 @@ import com.example.linkpoint.protocol.LludpPackets
 import com.example.linkpoint.protocol.LoginRequestParams
 import com.example.linkpoint.protocol.NetworkErrorCategory
 import com.example.linkpoint.protocol.NetworkResilience
+import com.example.linkpoint.protocol.ScriptAndEconomyProtocol
 import com.example.linkpoint.protocol.SimEvent
+import com.example.linkpoint.protocol.SimulatorFeatures
 import com.example.linkpoint.protocol.SlBinaryParsers
+import com.example.linkpoint.protocol.SlurlParser
+import com.example.linkpoint.protocol.SlAssetType
+import com.example.linkpoint.protocol.SlFolderType
+import com.example.linkpoint.protocol.SlInventoryType
+import com.example.linkpoint.protocol.SlWearableType
 import com.example.linkpoint.protocol.XmlRpcLoginClient
 import com.example.linkpoint.render.LinkpointGlRenderer
 import com.example.linkpoint.render.RenderSceneSnapshot
@@ -64,7 +73,10 @@ import com.example.linkpoint.store.ImConversation
 import com.example.linkpoint.store.InventoryEntry
 import com.example.linkpoint.store.MapRegionTile
 import com.example.linkpoint.store.NearbyAvatarInfo
+import com.example.linkpoint.store.NotecardViewerState
 import com.example.linkpoint.store.ScriptDialogPrompt
+import com.example.linkpoint.store.ScriptPermissionPrompt
+import com.example.linkpoint.store.TexturePreviewState
 import com.example.linkpoint.store.ViewerState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -77,6 +89,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -106,6 +119,10 @@ class ViewerSessionViewModel(application: Application) : AndroidViewModel(applic
     private var terrain = LocalSandboxBuilder.buildTerrain()
     private val allSceneObjects = LinkedHashMap<Int, SceneObject>()
     private val manualHudAttachments = LinkedHashMap<Int, SceneObject>()
+    private val nextManualAttachmentLocalId = AtomicInteger(9200)
+    private val wornWearablesByType = ConcurrentHashMap<Int, UUID>()
+    private val cofLinksByTargetItemId = ConcurrentHashMap<UUID, UUID>()
+    @Volatile private var currentCofFolderId: UUID? = null
     private val capsAttachmentOverridesByUuid = ConcurrentHashMap<UUID, CapsAttachmentTransform>()
     private val capsAttachmentOverridesByLocalId = ConcurrentHashMap<Int, CapsAttachmentTransform>()
     private val animeshAnimationsByUuid = ConcurrentHashMap<UUID, List<LludpPackets.AvatarAnimationEntry>>()
@@ -113,6 +130,7 @@ class ViewerSessionViewModel(application: Application) : AndroidViewModel(applic
     private val requestedRenderMaterialIds = ConcurrentHashMap.newKeySet<UUID>()
     private val avatars = LinkedHashMap<UUID, AvatarEntity>()
     private val knownNames = LinkedHashMap<UUID, String>()
+    private val neighborSimulators = ConcurrentHashMap<Long, LludpPackets.NeighborSimulatorEndpoint>()
 
     private var selfAgentId: UUID = UUID.fromString("11111111-1111-4111-8111-111111111111")
     private var selfAvatarName: String = "Resident"
@@ -148,10 +166,26 @@ class ViewerSessionViewModel(application: Application) : AndroidViewModel(applic
         val savedAccount: SavedAccountEntity?,
         val mfaHash: String = ""
     )
+    private data class PendingRegionTeleport(
+        val targetRegionName: String,
+        val position: Vec3,
+        val requestedAtMs: Long = System.currentTimeMillis()
+    )
+
     private var lastLoginAttempt: LoginAttemptSpec? = null
     private var loginJob: Job? = null
+    private var handoffJob: Job? = null
+    private var pendingTeleportTimeoutJob: Job? = null
+    @Volatile private var pendingRegionTeleport: PendingRegionTeleport? = null
     private var lastRegionGridX: Int = 1000
     private var lastRegionGridY: Int = 1000
+
+    private val sandboxMapRegions = listOf(
+        MapRegionTile(1000, 1000, "Linkpoint Archipelago", "PG", 3),
+        MapRegionTile(1001, 1000, "Harbor Reach", "PG", 1),
+        MapRegionTile(1000, 1001, "Obsidian Spire", "Mature", 2),
+        MapRegionTile(999, 1000, "Emerald Cove", "PG", 0)
+    )
 
     init {
         viewModelScope.launch {
@@ -208,6 +242,8 @@ class ViewerSessionViewModel(application: Application) : AndroidViewModel(applic
                             } else conn
                             s.copy(
                                 connection = updatedConn,
+                                isTeleporting = false,
+                                teleportStatusMessage = null,
                                 localChat = (s.localChat + ChatMessage(
                                     speaker = "Region",
                                     text = "Connected to ${evt.regionName} (Water ${evt.waterHeight}m)",
@@ -286,13 +322,17 @@ class ViewerSessionViewModel(application: Application) : AndroidViewModel(applic
                         val yawRad = SeatedAvatarTransformResolver.extractYawRadians(worldRot)
                         val heightM = evt.scale.z.takeIf { it in 1.1f..2.8f } ?: existing?.heightMeters ?: 1.82f
                         val baked = evt.textureEntry
-                        val headTex = baked.faceTextures[SlBinaryParsers.BAKE_FACE_HEAD] ?: existing?.bakedHeadTextureId
-                        val upperTex = baked.faceTextures[SlBinaryParsers.BAKE_FACE_UPPER] ?: existing?.bakedUpperTextureId
-                        val lowerTex = baked.faceTextures[SlBinaryParsers.BAKE_FACE_LOWER] ?: existing?.bakedLowerTextureId
-                        val eyesTex = baked.faceTextures[SlBinaryParsers.BAKE_FACE_EYES] ?: existing?.bakedEyesTextureId
-                        val hairTex = baked.faceTextures[SlBinaryParsers.BAKE_FACE_HAIR] ?: existing?.bakedHairTextureId
+                        val mergedBakes = AvatarTextureIndex.extractBakedTextures(
+                            baked,
+                            existing?.effectiveBakedTextures().orEmpty()
+                        )
+                        val headTex = mergedBakes[AvatarTextureIndex.HeadBaked] ?: existing?.bakedHeadTextureId
+                        val upperTex = mergedBakes[AvatarTextureIndex.UpperBaked] ?: existing?.bakedUpperTextureId
+                        val lowerTex = mergedBakes[AvatarTextureIndex.LowerBaked] ?: existing?.bakedLowerTextureId
+                        val eyesTex = mergedBakes[AvatarTextureIndex.EyesBaked] ?: existing?.bakedEyesTextureId
+                        val hairTex = mergedBakes[AvatarTextureIndex.HairBaked] ?: existing?.bakedHairTextureId
 
-                        listOfNotNull(headTex, upperTex, lowerTex, eyesTex, hairTex, baked.defaultTextureId)
+                        (mergedBakes.values + listOfNotNull(baked.defaultTextureId))
                             .forEach { assetManager.requestTexture(it, highPriority = true) }
 
                         val activeAnimIds = existing?.activeAnimationIds.orEmpty()
@@ -338,7 +378,8 @@ class ViewerSessionViewModel(application: Application) : AndroidViewModel(applic
                             bakedUpperTextureId = upperTex,
                             bakedLowerTextureId = lowerTex,
                             bakedEyesTextureId = eyesTex,
-                            bakedHairTextureId = hairTex
+                            bakedHairTextureId = hairTex,
+                            bakedTextures = mergedBakes
                         )
                         avatars[evt.agentId] = updatedAvatar
 
@@ -380,14 +421,17 @@ class ViewerSessionViewModel(application: Application) : AndroidViewModel(applic
                         val matchingAvatar = avatars.values.firstOrNull { it.localId == evt.localId }
                         if (matchingAvatar != null) {
                             val te = evt.textureEntry
-                            val headTex = te?.faceTextures?.get(SlBinaryParsers.BAKE_FACE_HEAD) ?: matchingAvatar.bakedHeadTextureId
-                            val upperTex = te?.faceTextures?.get(SlBinaryParsers.BAKE_FACE_UPPER) ?: matchingAvatar.bakedUpperTextureId
-                            val lowerTex = te?.faceTextures?.get(SlBinaryParsers.BAKE_FACE_LOWER) ?: matchingAvatar.bakedLowerTextureId
-                            val eyesTex = te?.faceTextures?.get(SlBinaryParsers.BAKE_FACE_EYES) ?: matchingAvatar.bakedEyesTextureId
-                            val hairTex = te?.faceTextures?.get(SlBinaryParsers.BAKE_FACE_HAIR) ?: matchingAvatar.bakedHairTextureId
+                            val mergedBakes = AvatarTextureIndex.extractBakedTextures(
+                                te,
+                                matchingAvatar.effectiveBakedTextures()
+                            )
+                            val headTex = mergedBakes[AvatarTextureIndex.HeadBaked] ?: matchingAvatar.bakedHeadTextureId
+                            val upperTex = mergedBakes[AvatarTextureIndex.UpperBaked] ?: matchingAvatar.bakedUpperTextureId
+                            val lowerTex = mergedBakes[AvatarTextureIndex.LowerBaked] ?: matchingAvatar.bakedLowerTextureId
+                            val eyesTex = mergedBakes[AvatarTextureIndex.EyesBaked] ?: matchingAvatar.bakedEyesTextureId
+                            val hairTex = mergedBakes[AvatarTextureIndex.HairBaked] ?: matchingAvatar.bakedHairTextureId
                             if (te != null) {
-                                listOfNotNull(headTex, upperTex, lowerTex, eyesTex, hairTex)
-                                    .forEach { assetManager.requestTexture(it, highPriority = true) }
+                                mergedBakes.values.forEach { assetManager.requestTexture(it, highPriority = true) }
                             }
 
                             if (matchingAvatar.parentId != 0) {
@@ -399,7 +443,8 @@ class ViewerSessionViewModel(application: Application) : AndroidViewModel(applic
                                     bakedUpperTextureId = upperTex,
                                     bakedLowerTextureId = lowerTex,
                                     bakedEyesTextureId = eyesTex,
-                                    bakedHairTextureId = hairTex
+                                    bakedHairTextureId = hairTex,
+                                    bakedTextures = mergedBakes
                                 )
                             } else {
                                 val isActivelySteeringSelf = matchingAvatar.isSelf && isSelfActivelySteering()
@@ -433,7 +478,7 @@ class ViewerSessionViewModel(application: Application) : AndroidViewModel(applic
                                         bakedUpperTextureId = upperTex,
                                         bakedLowerTextureId = lowerTex,
                                         bakedEyesTextureId = eyesTex,
-                                        bakedHairTextureId = hairTex
+                                        bakedHairTextureId = hairTex,
                                     )
                                     if (matchingAvatar.isSelf) {
                                         lludpEngine.avatarPos = evt.position
@@ -456,6 +501,7 @@ class ViewerSessionViewModel(application: Application) : AndroidViewModel(applic
                                         bakedHairTextureId = hairTex
                                     )
                                 }
+                                    bakedTextures = mergedBakes
                             }
                             refreshNearbyRadar()
                             pushSceneSnapshot()
@@ -540,13 +586,18 @@ class ViewerSessionViewModel(application: Application) : AndroidViewModel(applic
                     }
                     is SimEvent.AvatarAppearanceReceived -> {
                         val baked = evt.bakedTextures
-                        val headTex = baked.faceTextures[SlBinaryParsers.BAKE_FACE_HEAD]
-                        val upperTex = baked.faceTextures[SlBinaryParsers.BAKE_FACE_UPPER]
-                        val lowerTex = baked.faceTextures[SlBinaryParsers.BAKE_FACE_LOWER]
-                        val eyesTex = baked.faceTextures[SlBinaryParsers.BAKE_FACE_EYES]
-                        val hairTex = baked.faceTextures[SlBinaryParsers.BAKE_FACE_HAIR]
+                        val existing = avatars[evt.agentId]
+                        val mergedBakes = AvatarTextureIndex.extractBakedTextures(
+                            baked,
+                            existing?.effectiveBakedTextures().orEmpty()
+                        )
+                        val headTex = mergedBakes[AvatarTextureIndex.HeadBaked]
+                        val upperTex = mergedBakes[AvatarTextureIndex.UpperBaked]
+                        val lowerTex = mergedBakes[AvatarTextureIndex.LowerBaked]
+                        val eyesTex = mergedBakes[AvatarTextureIndex.EyesBaked]
+                        val hairTex = mergedBakes[AvatarTextureIndex.HairBaked]
 
-                        listOfNotNull(headTex, upperTex, lowerTex, eyesTex, hairTex, baked.defaultTextureId)
+                        (mergedBakes.values + listOfNotNull(baked.defaultTextureId))
                             .forEach { assetManager.requestTexture(it, highPriority = true) }
                         baked.faceTextures.values.forEach { assetManager.requestTexture(it, highPriority = true) }
 
@@ -556,7 +607,6 @@ class ViewerSessionViewModel(application: Application) : AndroidViewModel(applic
                             return minS + norm * (maxS - minS)
                         }
 
-                        val existing = avatars[evt.agentId]
                         val isSelf = evt.agentId == selfAgentId
                         val base = existing ?: AvatarEntity(
                             agentId = evt.agentId,
@@ -577,6 +627,7 @@ class ViewerSessionViewModel(application: Application) : AndroidViewModel(applic
                             bakedLowerTextureId = lowerTex ?: base.bakedLowerTextureId,
                             bakedEyesTextureId = eyesTex ?: base.bakedEyesTextureId,
                             bakedHairTextureId = hairTex ?: base.bakedHairTextureId,
+                            bakedTextures = mergedBakes,
                             visualParamsCount = evt.visualParams.size
                         )
                         if (!isSelf && !knownNames.containsKey(evt.agentId)) {
@@ -607,6 +658,29 @@ class ViewerSessionViewModel(application: Application) : AndroidViewModel(applic
                         }
                     }
                     is SimEvent.AgentWearablesReceived -> {
+                        val zeroUuid = UUID(0L, 0L)
+                        evt.wearableItems.forEach { (wType, itemId, _) ->
+                            if (itemId != zeroUuid) {
+                                wornWearablesByType[wType] = itemId
+                            }
+                        }
+                        val wornItemIds = wornWearablesByType.values.toSet()
+                        if (wornItemIds.isNotEmpty()) {
+                            _state.update { s ->
+                                s.copy(
+                                    inventoryEntries = s.inventoryEntries.map { entry ->
+                                        val matchedType = evt.wearableItems.firstOrNull { it.second == entry.id }?.first
+                                        if (matchedType != null) {
+                                            entry.copy(isWorn = true, wearableType = matchedType)
+                                        } else if ((entry.assetType == SlWearableType.ASSET_TYPE_CLOTHING || entry.assetType == SlWearableType.ASSET_TYPE_BODYPART) && entry.isWorn && entry.id !in wornItemIds) {
+                                            entry.copy(isWorn = false)
+                                        } else {
+                                            entry
+                                        }
+                                    }
+                                )
+                            }
+                        }
                         avatars[selfAgentId]?.let { selfAv ->
                             avatars[selfAgentId] = selfAv.copy(wearableCount = evt.wearableCount)
                         }
@@ -658,6 +732,40 @@ class ViewerSessionViewModel(application: Application) : AndroidViewModel(applic
                             pushSceneSnapshot()
                         }
                     }
+                    is SimEvent.ScriptQuestionReceived -> {
+                        _state.update {
+                            it.copy(
+                                scriptQuestion = ScriptPermissionPrompt(
+                                    taskId = evt.taskId,
+                                    itemId = evt.itemId,
+                                    objectName = evt.objectName,
+                                    ownerName = evt.objectOwner,
+                                    questions = evt.questions,
+                                    experienceId = evt.experienceId,
+                                    permissions = evt.permissions,
+                                    hasDebitPermission = evt.hasDebitPermission
+                                )
+                            )
+                        }
+                    }
+                    is SimEvent.ScriptDialogReceived -> {
+                        _state.update {
+                            it.copy(
+                                scriptDialog = ScriptDialogPrompt(
+                                    objectName = evt.objectName,
+                                    message = evt.message,
+                                    buttons = evt.buttons,
+                                    channel = evt.channel,
+                                    isTextBox = evt.isTextBox,
+                                    objectId = evt.objectId,
+                                    ownerName = evt.ownerName
+                                )
+                            )
+                        }
+                    }
+                    is SimEvent.MoneyBalanceReceived -> {
+                        handleMoneyBalanceUpdate(evt.moneyBalance, evt.transactionSuccess, evt.description)
+                    }
                     is SimEvent.TerrainPatchReceived -> {
                         terrain.applyPatch(evt.patchX, evt.patchY, evt.avgHeight)
                         pushSceneSnapshot()
@@ -690,11 +798,113 @@ class ViewerSessionViewModel(application: Application) : AndroidViewModel(applic
                             else -> "Region"
                         }
                         val tile = MapRegionTile(evt.x, evt.y, evt.name, accessLabel, evt.agents)
+                        if (evt.name.equals(currentRegionName(), ignoreCase = true)) {
+                            lastRegionGridX = evt.x
+                            lastRegionGridY = evt.y
+                        }
                         _state.update { s ->
-                            val next = (s.mapRegions.filterNot { it.gridX == evt.x && it.gridY == evt.y } + tile)
-                                .takeLast(48)
+                            val next = (s.mapRegions.filterNot {
+                                (it.gridX == evt.x && it.gridY == evt.y) || it.name.equals(evt.name, ignoreCase = true)
+                            } + tile).takeLast(64)
                             s.copy(mapRegions = next)
                         }
+                        val pending = pendingRegionTeleport
+                        if (pending != null && evt.name.equals(pending.targetRegionName, ignoreCase = true)) {
+                            pendingRegionTeleport = null
+                            pendingTeleportTimeoutJob?.cancel()
+                            val handle = LludpPackets.toRegionHandle(evt.x, evt.y)
+                            _state.update {
+                                it.copy(
+                                    isTeleporting = true,
+                                    teleportStatusMessage = "Teleporting to ${evt.name} <${pending.position.x.toInt()}, ${pending.position.y.toInt()}, ${pending.position.z.toInt()}>..."
+                                )
+                            }
+                            lludpEngine.sendTeleportLocation(handle, pending.position)
+                            scheduleTeleportWatchdog(evt.name)
+                        }
+                    }
+                    is SimEvent.MapSearchNotFound -> {
+                        val pending = pendingRegionTeleport
+                        if (pending != null && evt.queryName.equals(pending.targetRegionName, ignoreCase = true)) {
+                            pendingRegionTeleport = null
+                            pendingTeleportTimeoutJob?.cancel()
+                            failTeleport("Region \"${pending.targetRegionName}\" was not found on the grid.")
+                        }
+                    }
+                    is SimEvent.TeleportProgressReceived -> {
+                        _state.update {
+                            it.copy(
+                                isTeleporting = true,
+                                teleportStatusMessage = evt.message.ifBlank { "Teleporting..." }
+                            )
+                        }
+                    }
+                    is SimEvent.TeleportFailedReceived -> {
+                        val detail = if (evt.alertMessages.isNotEmpty()) {
+                            "${evt.reason} (${evt.alertMessages.joinToString("; ")})"
+                        } else {
+                            evt.reason
+                        }
+                        failTeleport(detail)
+                    }
+                    is SimEvent.TeleportLocalReceived -> {
+                        pendingRegionTeleport = null
+                        pendingTeleportTimeoutJob?.cancel()
+                        val currentSelf = avatars[selfAgentId]
+                        val nextYaw = if (hypot(evt.lookAt.x, evt.lookAt.y) > 1e-3f) {
+                            atan2(evt.lookAt.y, evt.lookAt.x)
+                        } else {
+                            currentSelf?.yaw ?: 0f
+                        }
+                        if (currentSelf != null) {
+                            avatars[selfAgentId] = currentSelf.copy(
+                                position = evt.position,
+                                yaw = nextYaw,
+                                isSitting = false
+                            )
+                        }
+                        lludpEngine.avatarPos = evt.position
+                        lludpEngine.avatarYaw = nextYaw
+                        hasServerSelfPosition = true
+                        lastServerSelfZ = evt.position.z
+                        verticalVelocityZ = 0f
+                        renderer.focusOverride = null
+                        renderer.resetOrbitView(alignYaw = nextYaw)
+                        _state.update {
+                            it.copy(
+                                avatarPosition = evt.position,
+                                isSitting = false,
+                                isTeleporting = false,
+                                teleportStatusMessage = null
+                            )
+                        }
+                        refreshNearbyRadar()
+                        pushSceneSnapshot()
+                        showToast("Teleported to <${evt.position.x.toInt()}, ${evt.position.y.toInt()}, ${evt.position.z.toInt()}>")
+                    }
+                    is SimEvent.EnableSimulatorReceived -> {
+                        val gx = LludpPackets.regionHandleToGridX(evt.regionHandle)
+                        val gy = LludpPackets.regionHandleToGridY(evt.regionHandle)
+                        val endpoint = LludpPackets.NeighborSimulatorEndpoint(
+                            regionHandle = evt.regionHandle,
+                            simIp = evt.simIp,
+                            simPort = evt.simPort
+                        )
+                        neighborSimulators[evt.regionHandle] = endpoint
+                        _state.update { it.copy(neighborSimulators = neighborSimulators.toMap()) }
+                        appendDiagnostic("[LLUDP] EnableSimulator neighbor ($gx, $gy) @ ${evt.simIp}:${evt.simPort}")
+                    }
+                    is SimEvent.DisableSimulatorReceived -> {
+                        if (evt.regionHandle != 0L) {
+                            neighborSimulators.remove(evt.regionHandle)
+                        } else {
+                            val matchingKey = neighborSimulators.entries.firstOrNull { (_, ep) ->
+                                ep.simIp == evt.simIp && ep.simPort == evt.simPort
+                            }?.key
+                            if (matchingKey != null) neighborSimulators.remove(matchingKey)
+                        }
+                        _state.update { it.copy(neighborSimulators = neighborSimulators.toMap()) }
+                        appendDiagnostic("[LLUDP] DisableSimulator neighbor @ ${evt.simIp}:${evt.simPort}")
                     }
                     is SimEvent.PingUpdated -> {
                         _state.update { s ->
@@ -729,9 +939,32 @@ class ViewerSessionViewModel(application: Application) : AndroidViewModel(applic
         viewModelScope.launch {
             capabilityManager.capsEvents.collect { evt ->
                 when (evt) {
+                    is CapsEvent.SimulatorFeaturesReceived -> {
+                        _state.update { it.copy(simulatorFeatures = evt.features) }
+                        appendDiagnostic(
+                            "[CAPS] SimulatorFeatures: meshRez=${evt.features.meshRezEnabled}, " +
+                                "physics=${evt.features.physicsShapeTypes.joinToString("/")}, " +
+                                "pbr=${evt.features.pbrMaterialEnabled}, " +
+                                "voice=${evt.features.voiceServerType.ifBlank { "default" }}, " +
+                                "maxMaterials=${evt.features.maxMaterialsPerTransaction}"
+                        )
+                    }
                     is CapsEvent.ParcelProperties -> _state.update { it.copy(parcelName = evt.parcelName) }
                     is CapsEvent.ScriptDialog -> _state.update {
-                        it.copy(scriptDialog = ScriptDialogPrompt(evt.objectName, evt.message, evt.buttons, evt.channel))
+                        it.copy(
+                            scriptDialog = ScriptDialogPrompt(
+                                objectName = evt.objectName,
+                                message = evt.message,
+                                buttons = evt.buttons,
+                                channel = evt.channel,
+                                isTextBox = evt.isTextBox,
+                                objectId = evt.objectId,
+                                ownerName = evt.ownerName
+                            )
+                        )
+                    }
+                    is CapsEvent.MoneyBalanceUpdated -> {
+                        handleMoneyBalanceUpdate(evt.moneyBalance, evt.transactionSuccess, evt.description)
                     }
                     is CapsEvent.AttachmentsUpdated -> {
                         applyCapsAttachmentUpdates(evt.updates)
@@ -773,6 +1006,22 @@ class ViewerSessionViewModel(application: Application) : AndroidViewModel(applic
                     is CapsEvent.TeleportFinish -> {
                         showToast("Arrived at simulator ${evt.simIp}:${evt.simPort}")
                         viewModelScope.launch { capabilityManager.fetchEnvironmentSettings() }
+                        performSimulatorHandoff(
+                            simIp = evt.simIp,
+                            simPort = evt.simPort,
+                            seedCap = evt.seedCap,
+                            regionHandle = evt.regionHandle,
+                            isTeleport = true,
+                            newPosition = null,
+                            newLookAt = null
+                        )
+                    }
+                    is CapsEvent.CrossedRegion -> {
+                            isTeleport = false,
+                            newPosition = evt.position,
+                            newLookAt = evt.lookAt
+                    is CapsEvent.TeleportFailed -> {
+                        failTeleport(evt.reason)
                     }
                     is CapsEvent.HealthChanged -> {
                         _state.update { s ->
@@ -800,7 +1049,27 @@ class ViewerSessionViewModel(application: Application) : AndroidViewModel(applic
                     }
                     is AssetStreamEvent.TextureReady -> {
                         renderer.putStreamedTexture(evt.textureId, evt.bitmap)
-                        _state.update { it.copy(textureRevision = it.textureRevision + 1) }
+                        _state.update { s ->
+                            val nextPreview = if (s.activeTexturePreview?.textureId == evt.textureId) {
+                                s.activeTexturePreview.copy(isLoading = false, error = null)
+                            } else {
+                                s.activeTexturePreview
+                            }
+                            s.copy(
+                                textureRevision = s.textureRevision + 1,
+                                activeTexturePreview = nextPreview
+                            )
+                        }
+                    }
+                    is AssetStreamEvent.NotecardReady -> {
+                        _state.update { s ->
+                            val nextNotecard = if (s.activeNotecard?.assetId == evt.assetId) {
+                                s.activeNotecard.copy(body = evt.text, isLoading = false, error = null)
+                            } else {
+                                s.activeNotecard
+                            }
+                            s.copy(activeNotecard = nextNotecard)
+                        }
                     }
                     is AssetStreamEvent.DisplayNamesResolved -> {
                         evt.names.forEach { (id, name) ->
@@ -1013,11 +1282,25 @@ class ViewerSessionViewModel(application: Application) : AndroidViewModel(applic
                 assetManager.configureCapabilities(capsRes.capabilities)
                 if (capsRes.capabilities.containsKey("EnvironmentSettings") || capsRes.capabilities.containsKey("ExtEnvironment")) {
                     capabilityManager.fetchEnvironmentSettings()
+                if (capsRes.capabilities.containsKey("SimulatorFeatures")) {
+                    launch { capabilityManager.fetchSimulatorFeatures() }
                 }
                 showToast("Transport recovered (${capsRes.capabilities.size} CAPS active)")
             }
         }
     }
+
+    override fun refreshSimulatorFeatures() {
+        if (_state.value.connection !is ConnectionState.Connected) return
+        viewModelScope.launch {
+            capabilityManager.fetchSimulatorFeatures()
+        }
+    }
+
+    override fun getSimulatorFeatures(): SimulatorFeatures? = _state.value.simulatorFeatures
+
+    override fun getNeighborSimulators(): Map<Long, LludpPackets.NeighborSimulatorEndpoint> =
+        neighborSimulators.toMap()
 
     override fun runNetworkDiagnostics() {
         val grid = _state.value.grids.firstOrNull { it.gridId == _state.value.selectedGridId }
@@ -1256,6 +1539,9 @@ class ViewerSessionViewModel(application: Application) : AndroidViewModel(applic
             terrain = TerrainGrid(gridSize = 65, waterHeight = 20.0f)
             allSceneObjects.clear()
             manualHudAttachments.clear()
+            wornWearablesByType.clear()
+            cofLinksByTargetItemId.clear()
+            currentCofFolderId = null
             capsAttachmentOverridesByUuid.clear()
             capsAttachmentOverridesByLocalId.clear()
             animeshAnimationsByUuid.clear()
@@ -1263,6 +1549,7 @@ class ViewerSessionViewModel(application: Application) : AndroidViewModel(applic
             requestedRenderMaterialIds.clear()
             avatars.clear()
             knownNames.clear()
+            neighborSimulators.clear()
             requestedProfiles.clear()
             pressedMoveKeys.clear()
             verticalVelocityZ = 0f
@@ -1278,24 +1565,36 @@ class ViewerSessionViewModel(application: Application) : AndroidViewModel(applic
                 isSelf = true
             )
 
+            val cofFolder = response.inventorySkeleton.firstOrNull { f ->
+                f.typeDefault == SlFolderType.CURRENT_OUTFIT.code ||
+                    f.name.equals("Current Outfit", ignoreCase = true)
+            }
+            currentCofFolderId = cofFolder?.folderId
+
             val invEntries = response.inventorySkeleton.map { f ->
                 InventoryEntry(
                     id = f.folderId,
                     parentId = f.parentId,
                     name = f.name,
                     isFolder = true,
-                    assetType = f.typeDefault
+                    assetType = f.typeDefault,
+                    folderType = f.typeDefault
                 )
             }
 
             lastRegionGridX = (response.regionX / 256).coerceAtLeast(0)
             lastRegionGridY = (response.regionY / 256).coerceAtLeast(0)
             lludpEngine.connect(response)
+            if (capsResult.capabilities.containsKey("SimulatorFeatures")) {
+                viewModelScope.launch { capabilityManager.fetchSimulatorFeatures() }
+            }
             if (capsResult.capabilities.containsKey("AttachmentResources")) {
                 viewModelScope.launch { capabilityManager.fetchAttachmentResources() }
             }
             if (capsResult.capabilities.containsKey("EnvironmentSettings") || capsResult.capabilities.containsKey("ExtEnvironment")) {
                 viewModelScope.launch { capabilityManager.fetchEnvironmentSettings() }
+            if (capabilityManager.hasAis3Support()) {
+                syncCurrentOutfitFolder()
             }
 
             _state.update { s ->
@@ -1309,7 +1608,16 @@ class ViewerSessionViewModel(application: Application) : AndroidViewModel(applic
                         simPort = response.simPort
                     ),
                     avatarPosition = Vec3(128f, 128f, 23f),
+                    simulatorFeatures = capabilityManager.simulatorFeatures,
+                    neighborSimulators = emptyMap(),
                     inventoryEntries = invEntries,
+                    lindenBalance = null,
+                    scriptDialog = null,
+                    scriptQuestion = null,
+                    currentOutfitFolderId = currentCofFolderId,
+                    cofVersion = cofFolder?.version ?: 0,
+                    activeNotecard = null,
+                    activeTexturePreview = null,
                     localChat = listOf(
                         ChatMessage(speaker = grid.name, text = response.message, isSystem = true),
                         ChatMessage(
@@ -1365,12 +1673,16 @@ class ViewerSessionViewModel(application: Application) : AndroidViewModel(applic
         LocalSandboxBuilder.buildWorldObjects(terrain).forEach { allSceneObjects[it.localId] = it }
 
         manualHudAttachments.clear()
+        wornWearablesByType.clear()
+        cofLinksByTargetItemId.clear()
+        currentCofFolderId = null
         capsAttachmentOverridesByUuid.clear()
         capsAttachmentOverridesByLocalId.clear()
         animeshAnimationsByUuid.clear()
         resolvedRenderMaterials.clear()
         requestedRenderMaterialIds.clear()
         knownNames.clear()
+        neighborSimulators.clear()
         requestedProfiles.clear()
         pressedMoveKeys.clear()
         verticalVelocityZ = 0f
@@ -1386,29 +1698,162 @@ class ViewerSessionViewModel(application: Application) : AndroidViewModel(applic
         selfAvatarName = self.displayName
 
         val rootId = UUID.fromString("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
-        val hudsFolder = UUID.fromString("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
+        val bodyPartsFolder = UUID.fromString("b1111111-1111-4111-8111-111111111111")
+        val clothingFolder = UUID.fromString("dddddddd-dddd-4ddd-8ddd-dddddddddddd")
+        val outerwearFolder = UUID.fromString("d1111111-1111-4111-8111-111111111111")
+        val everydayLayersFolder = UUID.fromString("d2222222-2222-4222-8222-222222222222")
+        val objectsFolder = UUID.fromString("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
+        val hudsSubfolder = UUID.fromString("b2222222-2222-4222-8222-222222222222")
+        val accessoriesSubfolder = UUID.fromString("b3333333-3333-4333-8333-333333333333")
+        val notecardsFolder = UUID.fromString("eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee")
+        val texturesFolder = UUID.fromString("ffffffff-ffff-4fff-8fff-ffffffffffff")
         val landmarksFolder = UUID.fromString("cccccccc-cccc-4ccc-8ccc-cccccccccccc")
-        val outfitsFolder = UUID.fromString("dddddddd-dddd-4ddd-8ddd-dddddddddddd")
+
+        val shapeItemId = UUID.fromString("10000000-0000-4000-8000-000000000001")
+        val skinItemId = UUID.fromString("10000000-0000-4000-8000-000000000002")
+        val eyesItemId = UUID.fromString("10000000-0000-4000-8000-000000000003")
+        val hairItemId = UUID.fromString("10000000-0000-4000-8000-000000000004")
+        val jacketItemId = UUID.fromString("20000000-0000-4000-8000-000000000001")
+        val coatItemId = UUID.fromString("20000000-0000-4000-8000-000000000002")
+        val pantsItemId = UUID.fromString("20000000-0000-4000-8000-000000000003")
+        val bootsItemId = UUID.fromString("20000000-0000-4000-8000-000000000004")
+        val universalTattooItemId = UUID.fromString("20000000-0000-4000-8000-000000000005")
+
+        val welcomeNotecardAssetId = UUID.fromString("70000000-0000-4000-8000-000000000001")
+        val lslGuideNotecardAssetId = UUID.fromString("70000000-0000-4000-8000-000000000002")
+        val mosaicTextureAssetId = UUID.fromString("80000000-0000-4000-8000-000000000001")
+        val neonGridTextureAssetId = UUID.fromString("80000000-0000-4000-8000-000000000002")
+
+        seedSandboxPreviewAssets(
+            welcomeNotecardAssetId = welcomeNotecardAssetId,
+            lslGuideNotecardAssetId = lslGuideNotecardAssetId,
+            mosaicTextureAssetId = mosaicTextureAssetId,
+            neonGridTextureAssetId = neonGridTextureAssetId
+        )
+
+        wornWearablesByType[SlWearableType.SHAPE.code] = shapeItemId
+        wornWearablesByType[SlWearableType.SKIN.code] = skinItemId
+        wornWearablesByType[SlWearableType.EYES.code] = eyesItemId
+        wornWearablesByType[SlWearableType.JACKET.code] = jacketItemId
+        wornWearablesByType[SlWearableType.PANTS.code] = pantsItemId
 
         val sandboxInventory = listOf(
             InventoryEntry(rootId, UUID(0L, 0L), "My Inventory (Local Sandbox)", true, 8),
-            InventoryEntry(hudsFolder, rootId, "Avatar HUD Attachments", true, 6),
+            InventoryEntry(bodyPartsFolder, rootId, "Body Parts", true, 13),
+            InventoryEntry(clothingFolder, rootId, "Clothing", true, 5),
+            InventoryEntry(outerwearFolder, clothingFolder, "Outerwear", true, 5),
+            InventoryEntry(everydayLayersFolder, clothingFolder, "Everyday Layers", true, 5),
+            InventoryEntry(objectsFolder, rootId, "Objects & HUDs", true, 6),
+            InventoryEntry(hudsSubfolder, objectsFolder, "Avatar HUD Attachments", true, 6),
+            InventoryEntry(accessoriesSubfolder, objectsFolder, "3D Accessories", true, 6),
+            InventoryEntry(notecardsFolder, rootId, "Notecards", true, 7),
+            InventoryEntry(texturesFolder, rootId, "Textures", true, 0),
             InventoryEntry(landmarksFolder, rootId, "Landmarks", true, 3),
             InventoryEntry(outfitsFolder, rootId, "Outfits & Accessories", true, 5),
             InventoryEntry(manualHudAttachments[9032]!!.uuid, hudsFolder, "AO & Flight Booster HUD", false, 6, isWorn = true, attachmentPoint = 32),
             InventoryEntry(manualHudAttachments[9034]!!.uuid, hudsFolder, "EEP Atmosphere HUD", false, 6, isWorn = true, attachmentPoint = 34),
             InventoryEntry(manualHudAttachments[9036]!!.uuid, hudsFolder, "Avatar Outfit & Tint HUD", false, 6, isWorn = true, attachmentPoint = 36),
             InventoryEntry(UUID.randomUUID(), outfitsFolder, "Obsidian Telemetry Jacket", false, 5, isWorn = true, attachmentPoint = 5),
+            InventoryEntry(UUID.randomUUID(), landmarksFolder, "Linkpoint Welcome Deck", false, 3, assetId = UUID.randomUUID()),
+            InventoryEntry(UUID.randomUUID(), landmarksFolder, "Harbor Signal Spire", false, 3, assetId = UUID.randomUUID())
+
+            // System Body Parts (assetType = 13)
+            InventoryEntry(
+                id = shapeItemId,
+                parentId = bodyPartsFolder,
+                name = "Cybernetic Explorer Shape",
+                isFolder = false,
+                assetType = 13,
+                isWorn = true,
+                description = "Balanced Bento proportion shape",
+                invType = 18,
+                flags = SlWearableType.SHAPE.code,
+                wearableType = SlWearableType.SHAPE.code
+            ),
+                id = skinItemId,
+                name = "Warm Alabaster Skin",
+                description = "Baked-on-Mesh system skin layer",
+                flags = SlWearableType.SKIN.code,
+                wearableType = SlWearableType.SKIN.code
+                id = eyesItemId,
+                name = "Luminous Horizon Eyes",
+                description = "Deep cyan iris system eyes",
+                flags = SlWearableType.EYES.code,
+                wearableType = SlWearableType.EYES.code
+                id = hairItemId,
+                name = "Cobalt Breeze System Hair",
+                isWorn = false,
+                description = "System hair & brow base",
+                flags = SlWearableType.HAIR.code,
+                wearableType = SlWearableType.HAIR.code
+            // System Clothing (assetType = 5) inside nested subfolders
+                id = jacketItemId,
+                parentId = outerwearFolder,
+                name = "Obsidian Telemetry Jacket",
+                assetType = 5,
+                description = "High-collar system jacket layer",
+                flags = SlWearableType.JACKET.code,
+                wearableType = SlWearableType.JACKET.code
+                id = coatItemId,
+                name = "Stormshield Expedition Coat",
+                description = "Weatherproof overcoat (replaces Jacket slot)",
+                id = pantsItemId,
+                parentId = everydayLayersFolder,
+                name = "Carbon Weave Cargo Pants",
+                description = "Reinforced system pants layer",
+                flags = SlWearableType.PANTS.code,
+                wearableType = SlWearableType.PANTS.code
+                id = bootsItemId,
+                name = "Grid Strider Boots",
+                assetType = SlAssetType.CLOTHING.code,
+                description = "All-terrain system footwear",
+                invType = SlInventoryType.WEARABLE.code,
+                flags = SlWearableType.SHOES.code,
+                wearableType = SlWearableType.SHOES.code
+                id = universalTattooItemId,
+                name = "Bakes-on-Mesh Aux Universal Tattoo",
+                description = "BoM Universal wearable (type 17) targeting Aux1..Aux3 & LeftArm/LeftLeg bakes",
+                flags = SlWearableType.UNIVERSAL.code,
+                wearableType = SlWearableType.UNIVERSAL.code
+            // 3D Objects & HUDs (assetType = 6) inside nested subfolders
+            InventoryEntry(manualHudAttachments[9032]!!.uuid, hudsSubfolder, "AO & Flight Booster HUD", false, 6, isWorn = true, attachmentPoint = 32, invType = 17),
+            InventoryEntry(manualHudAttachments[9034]!!.uuid, hudsSubfolder, "EEP Atmosphere HUD", false, 6, isWorn = true, attachmentPoint = 34, invType = 17),
+            InventoryEntry(manualHudAttachments[9036]!!.uuid, hudsSubfolder, "Avatar Outfit & Tint HUD", false, 6, isWorn = true, attachmentPoint = 36, invType = 17),
+            InventoryEntry(UUID.fromString("60000000-0000-4000-8000-000000000001"), hudsSubfolder, "Tactical Radar Compass HUD", false, 6, isWorn = false, attachmentPoint = 35, description = "Compact mini-compass HUD for Top Center", invType = 17),
+            InventoryEntry(UUID.fromString("60000000-0000-4000-8000-000000000002"), accessoriesSubfolder, "Holo Wrist Communicator", false, 6, isWorn = false, attachmentPoint = 10, description = "3D forearm projector attachment", invType = 6),
+            InventoryEntry(UUID.fromString("60000000-0000-4000-8000-000000000003"), accessoriesSubfolder, "Surveyor Companion Drone", false, 6, isWorn = false, attachmentPoint = 5, description = "Hovering shoulder companion", invType = 6),
+            // Notecards (assetType = 7)
+                id = UUID.fromString("71000000-0000-4000-8000-000000000001"),
+                parentId = notecardsFolder,
+                name = "Linkpoint Phase 2 Welcome Guide",
+                assetType = 7,
+                assetId = welcomeNotecardAssetId,
+                description = "Overview of nested folders, wearables, attachments & viewers",
+                invType = 7
+                id = UUID.fromString("71000000-0000-4000-8000-000000000002"),
+                name = "LSL HUD & Attachment Slot Reference",
+                assetId = lslGuideNotecardAssetId,
+                description = "HUD slots 31–38 & RezSingleAttachment 0x80 Add flag guide",
+            // Textures (assetType = 0)
+                id = UUID.fromString("81000000-0000-4000-8000-000000000001"),
+                parentId = texturesFolder,
+                name = "Archipelago Plaza Mosaic",
+                assetType = 0,
+                assetId = mosaicTextureAssetId,
+                description = "Architectural stone & cyan inlay diffuse map",
+                invType = 0
+                id = UUID.fromString("81000000-0000-4000-8000-000000000002"),
+                name = "Neon Telemetry Calibration Grid",
+                assetId = neonGridTextureAssetId,
+                description = "High-contrast UV & alpha alignment grid",
+            // Landmarks (assetType = 3)
             InventoryEntry(UUID.randomUUID(), landmarksFolder, "Linkpoint Welcome Deck", false, 3),
             InventoryEntry(UUID.randomUUID(), landmarksFolder, "Harbor Signal Spire", false, 3)
         )
 
-        val sandboxMap = listOf(
-            MapRegionTile(1000, 1000, "Linkpoint Archipelago", "PG", 3),
-            MapRegionTile(1001, 1000, "Harbor Reach", "PG", 1),
-            MapRegionTile(1000, 1001, "Obsidian Spire", "Mature", 2),
-            MapRegionTile(999, 1000, "Emerald Cove", "PG", 0)
-        )
+        pendingRegionTeleport = null
+        pendingTeleportTimeoutJob?.cancel()
+        handoffJob?.cancel()
 
         _state.update { s ->
             s.copy(
@@ -1417,9 +1862,20 @@ class ViewerSessionViewModel(application: Application) : AndroidViewModel(applic
                 parcelName = "Linkpoint Welcome Deck (Local Preview)",
                 isFlying = false,
                 isSitting = false,
+                isTeleporting = false,
+                teleportStatusMessage = null,
+                simulatorFeatures = null,
+                neighborSimulators = emptyMap(),
                 inventoryEntries = sandboxInventory,
                 expandedFolderIds = setOf(rootId, hudsFolder, landmarksFolder),
                 mapRegions = sandboxMap,
+                lindenBalance = ScriptAndEconomyProtocol.SANDBOX_DEFAULT_BALANCE,
+                scriptDialog = null,
+                scriptQuestion = null,
+                expandedFolderIds = setOf(rootId, hudsFolder, landmarksFolder, clothingFolder, outerwearFolder, objectsFolder, hudsSubfolder, notecardsFolder, texturesFolder),
+                mapRegions = sandboxMapRegions,
+                activeNotecard = null,
+                activeTexturePreview = null,
                 localChat = listOf(
                     ChatMessage(
                         speaker = "Linkpoint Sandbox",
@@ -1439,17 +1895,22 @@ class ViewerSessionViewModel(application: Application) : AndroidViewModel(applic
 
     override fun disconnect() {
         simLoopJob?.cancel()
+        handoffJob?.cancel()
+        pendingTeleportTimeoutJob?.cancel()
+        pendingRegionTeleport = null
         lludpEngine.disconnect(sendLogout = true)
         capabilityManager.shutdown()
         assetManager.clearSession()
         renderer.clearStreamedAssets()
         allSceneObjects.clear()
         manualHudAttachments.clear()
+        wornWearablesByType.clear()
         capsAttachmentOverridesByUuid.clear()
         capsAttachmentOverridesByLocalId.clear()
         animeshAnimationsByUuid.clear()
         resolvedRenderMaterials.clear()
         requestedRenderMaterialIds.clear()
+        neighborSimulators.clear()
         pressedMoveKeys.clear()
         requestedProfiles.clear()
         verticalVelocityZ = 0f
@@ -1460,12 +1921,20 @@ class ViewerSessionViewModel(application: Application) : AndroidViewModel(applic
             s.copy(
                 connection = ConnectionState.Disconnected,
                 activeFloater = null,
+                activeNotecard = null,
+                activeTexturePreview = null,
                 selectedObject = null,
                 selectedAvatarId = null,
                 projectedNametags = emptyList(),
                 activeKeyboardHint = null,
+                lindenBalance = null,
                 scriptDialog = null,
-                hudEditMode = false
+                scriptQuestion = null,
+                hudEditMode = false,
+                isTeleporting = false,
+                teleportStatusMessage = null,
+                simulatorFeatures = null,
+                neighborSimulators = emptyMap()
             )
         }
     }
@@ -2258,42 +2727,386 @@ class ViewerSessionViewModel(application: Application) : AndroidViewModel(applic
         appendImMessage(sessionId, convo.peerAgentId, convo.peerName, selfAvatarName, trimmed)
     }
 
-    override fun searchMapRegions(query: String) {
-        val conn = _state.value.connection
-        if (conn is ConnectionState.Connected) {
-            lludpEngine.requestMapBlocks(1000, 1000)
-            showToast("Requested map blocks for \"$query\"")
+    private fun scheduleTeleportWatchdog(destinationLabel: String) {
+        pendingTeleportTimeoutJob?.cancel()
+        pendingTeleportTimeoutJob = viewModelScope.launch {
+            delay(20000L)
+            if (_state.value.isTeleporting) {
+                failTeleport("Teleport to $destinationLabel timed out waiting for simulator response.")
+            }
+        }
+    }
+
+    private fun failTeleport(reason: String) {
+        pendingRegionTeleport = null
+        pendingTeleportTimeoutJob?.cancel()
+        val msg = reason.trim().ifBlank { "Teleport failed." }
+        _state.update {
+            it.copy(
+                isTeleporting = false,
+                teleportStatusMessage = null
+            )
+        }
+        appendLocalChat(ChatMessage(speaker = "Teleport", text = "Teleport failed: $msg", isSystem = true))
+        showToast("Teleport failed: $msg")
+    }
+
+    private fun performSimulatorHandoff(
+        simIp: String,
+        simPort: Int,
+        seedCap: String,
+        regionHandle: Long,
+        isTeleport: Boolean,
+        newPosition: Vec3?,
+        newLookAt: Vec3?
+    ) {
+        pendingRegionTeleport = null
+        pendingTeleportTimeoutJob?.cancel()
+        handoffJob?.cancel()
+
+        val promotedNeighbor = if (regionHandle != 0L) neighborSimulators.remove(regionHandle) else null
+        val effectiveSimIp = simIp.ifBlank { promotedNeighbor?.simIp.orEmpty() }
+        val effectiveSimPort = if (simPort in 1..65535) simPort else (promotedNeighbor?.simPort ?: simPort)
+
+        // Immediately clear stale departing-region capability URLs and SimulatorFeatures before re-seeding
+        capabilityManager.clearRegionCapabilities()
+        assetManager.configureCapabilities(emptyMap())
+
+        if (regionHandle != 0L) {
+            lastRegionGridX = LludpPackets.regionHandleToGridX(regionHandle)
+            lastRegionGridY = LludpPackets.regionHandleToGridY(regionHandle)
+        }
+
+        val cachedTile = _state.value.mapRegions.lastOrNull {
+            it.gridX == lastRegionGridX && it.gridY == lastRegionGridY
+        }
+
+        val selfAv = avatars[selfAgentId]
+        val resolvedYaw = if (newLookAt != null && hypot(newLookAt.x, newLookAt.y) > 1e-3f) {
+            atan2(newLookAt.y, newLookAt.x)
         } else {
-            showToast("Showing local sandbox regions matching \"$query\"")
+            selfAv?.yaw ?: 0f
+        }
+        val resolvedPos = newPosition ?: selfAv?.position ?: _state.value.avatarPosition
+
+        // Clear region-scoped prims, localId overrides, and non-self avatars from departing simulator
+        allSceneObjects.clear()
+        capsAttachmentOverridesByLocalId.clear()
+        requestedProfiles.clear()
+        avatars.clear()
+        if (selfAv != null) {
+            avatars[selfAgentId] = selfAv.copy(
+                position = resolvedPos,
+                yaw = resolvedYaw,
+                isSitting = if (isTeleport) false else selfAv.isSitting
+            )
+        }
+        if (isTeleport) {
+            terrain = TerrainGrid(gridSize = 65, waterHeight = terrain.waterHeight)
+            hasServerSelfPosition = false
+            verticalVelocityZ = 0f
+            renderer.focusOverride = null
+            renderer.resetOrbitView(alignYaw = resolvedYaw)
+        } else if (newPosition != null) {
+            lludpEngine.avatarPos = newPosition
+            lludpEngine.avatarYaw = resolvedYaw
+            hasServerSelfPosition = true
+            lastServerSelfZ = newPosition.z
+        }
+
+        lludpEngine.switchSimulator(
+            newSimIp = effectiveSimIp,
+            newSimPort = effectiveSimPort,
+            newSeedCapability = seedCap,
+            newRegionHandle = regionHandle
+        )
+
+        _state.update { s ->
+            val conn = s.connection
+            val updatedConn = if (conn is ConnectionState.Connected) {
+                conn.copy(
+                    simIp = effectiveSimIp,
+                    simPort = effectiveSimPort,
+                    regionName = cachedTile?.name ?: conn.regionName
+                )
+            } else conn
+            s.copy(
+                connection = updatedConn,
+                avatarPosition = resolvedPos,
+                simulatorFeatures = null,
+                neighborSimulators = neighborSimulators.toMap(),
+                isSitting = if (isTeleport) false else s.isSitting,
+                selectedObject = null,
+                selectedAvatarId = null,
+                nearbyAvatars = emptyList(),
+                projectedNametags = emptyList(),
+                isTeleporting = isTeleport,
+                teleportStatusMessage = if (isTeleport) "Connecting to ${cachedTile?.name ?: "$effectiveSimIp:$effectiveSimPort"}..." else null,
+                connectionHealth = s.connectionHealth.copy(
+                    lludpStatus = LayerHealthStatus.CONNECTING,
+                    lludpDetail = "Handshaking $effectiveSimIp:$effectiveSimPort...",
+                    capsStatus = if (seedCap.isNotBlank()) LayerHealthStatus.CONNECTING else LayerHealthStatus.DEGRADED,
+                    capsDetail = if (seedCap.isNotBlank()) "Negotiating destination CAPS..." else "No destination Seed CAPS"
+                )
+            )
+        }
+        pushSceneSnapshot()
+
+        handoffJob = viewModelScope.launch {
+            if (seedCap.isNotBlank()) {
+                val capsRes = capabilityManager.requestSeedCapabilities(seedCap)
+                assetManager.configureCapabilities(capsRes.capabilities)
+                capsRes.diagnostics.forEach { appendDiagnostic(it) }
+                if (capsRes.capabilities.containsKey("SimulatorFeatures")) {
+                    launch { capabilityManager.fetchSimulatorFeatures() }
+                }
+                if (capsRes.capabilities.containsKey("AttachmentResources")) {
+                    launch { capabilityManager.fetchAttachmentResources() }
+                }
+            } else {
+                capabilityManager.shutdown()
+                assetManager.configureCapabilities(emptyMap())
+            }
+
+            val destName = (_state.value.connection as? ConnectionState.Connected)?.regionName ?: "$effectiveSimIp:$effectiveSimPort"
+            _state.update { s ->
+                s.copy(
+                    isTeleporting = false,
+                    teleportStatusMessage = null
+                )
+            }
+            val actionVerb = if (isTeleport) "Arrived at" else "Crossed into"
+            appendLocalChat(
+                ChatMessage(
+                    speaker = "Region Handoff",
+                    text = "$actionVerb $destName ($effectiveSimIp:$effectiveSimPort)",
+                    isSystem = true
+                )
+            )
+            showToast("$actionVerb $destName")
+            refreshNearbyRadar()
+            pushSceneSnapshot()
+        }
+    }
+
+    override fun openSlurl(slurl: String) {
+        val parsed = SlurlParser.parse(slurl)
+        if (parsed == null) {
+            showToast("Invalid SLURL: ${slurl.take(48)}")
+            return
+        }
+        _state.update { s ->
+            s.copy(
+                mapTargetRegion = parsed.regionName,
+                mapTargetX = parsed.x,
+                mapTargetY = parsed.y,
+                mapTargetZ = parsed.z,
+                mapTargetRevision = s.mapTargetRevision + 1
+            )
+        }
+        val conn = _state.value.connection
+        if (conn is ConnectionState.Connected || conn is ConnectionState.LocalSandbox) {
+            teleportToRegion(parsed.regionName, parsed.x, parsed.y, parsed.z)
+        } else {
+            showToast("SLURL ready: ${parsed.regionName} <${parsed.x}, ${parsed.y}, ${parsed.z}>")
+        }
+    }
+
+    override fun searchMapRegions(query: String) {
+        val trimmed = query.trim()
+        val conn = _state.value.connection
+
+        if (SlurlParser.isPotentialSlurl(trimmed)) {
+            val parsed = SlurlParser.parse(trimmed)
+            if (parsed == null) {
+                showToast("Invalid SLURL format")
+                return
+            }
+            _state.update { s ->
+                s.copy(
+                    mapTargetRegion = parsed.regionName,
+                    mapTargetX = parsed.x,
+                    mapTargetY = parsed.y,
+                    mapTargetZ = parsed.z,
+                    mapTargetRevision = s.mapTargetRevision + 1
+                )
+            }
+            if (conn is ConnectionState.Connected) {
+                lludpEngine.requestMapName(parsed.regionName)
+                showToast("SLURL target: ${parsed.regionName} <${parsed.x}, ${parsed.y}, ${parsed.z}>")
+            } else {
+                val matching = sandboxMapRegions.filter { it.name.contains(parsed.regionName, ignoreCase = true) }
+                val nextTiles = matching.ifEmpty {
+                    listOf(MapRegionTile(1000, 1000, parsed.regionName, "PG", 1)) + sandboxMapRegions
+                }
+                _state.update { it.copy(mapRegions = nextTiles) }
+                showToast("SLURL target: ${parsed.regionName} <${parsed.x}, ${parsed.y}, ${parsed.z}>")
+            }
+            return
+        }
+
+        if (conn is ConnectionState.Connected) {
+            if (trimmed.isBlank()) {
+                lludpEngine.requestMapBlocks(lastRegionGridX, lastRegionGridY)
+                showToast("Refreshing nearby map regions...")
+            } else {
+                lludpEngine.requestMapName(trimmed)
+                showToast("Searching world map for \"$trimmed\"...")
+            }
+        } else {
+            val filtered = if (trimmed.isBlank()) {
+                sandboxMapRegions
+            } else {
+                sandboxMapRegions.filter { it.name.contains(trimmed, ignoreCase = true) }
+            }
+            _state.update { it.copy(mapRegions = filtered) }
+            showToast(
+                if (trimmed.isBlank()) "Showing all local sandbox regions"
+                else "Found ${filtered.size} sandbox region(s) matching \"$trimmed\""
+            )
         }
     }
 
     override fun teleportToRegion(regionName: String, x: Int, y: Int, z: Int) {
-        val clampedX = x.coerceIn(4, 252).toFloat()
-        val clampedY = y.coerceIn(4, 252).toFloat()
-        val clampedZ = z.coerceIn(18, 240).toFloat()
-        if (_state.value.connection is ConnectionState.Connected) {
-            val handle = (1000L shl 32) or 1000L
-            lludpEngine.sendTeleportLocation(handle, Vec3(clampedX, clampedY, clampedZ))
-            showToast("Teleporting to $regionName <$x, $y, $z>...")
+        val slurlOverride = if (SlurlParser.isPotentialSlurl(regionName)) SlurlParser.parse(regionName) else null
+        val targetRegion = (slurlOverride?.regionName ?: regionName).trim().ifBlank { currentRegionName() }
+        val effX = slurlOverride?.x ?: x
+        val effY = slurlOverride?.y ?: y
+        val effZ = slurlOverride?.z ?: z
+
+        val clampedX = effX.coerceIn(0, 256).toFloat()
+        val clampedY = effY.coerceIn(0, 256).toFloat()
+        val clampedZ = effZ.coerceIn(0, 4096).toFloat()
+        val targetVec = Vec3(clampedX, clampedY, clampedZ)
+
+        val conn = _state.value.connection
+        if (conn is ConnectionState.Connected) {
+            pendingTeleportTimeoutJob?.cancel()
+            val knownTile = _state.value.mapRegions.lastOrNull {
+                it.name.equals(targetRegion, ignoreCase = true)
+            }
+            when {
+                knownTile != null -> {
+                    pendingRegionTeleport = null
+                    val handle = LludpPackets.toRegionHandle(knownTile.gridX, knownTile.gridY)
+                    _state.update {
+                        it.copy(
+                            isTeleporting = true,
+                            teleportStatusMessage = "Teleporting to ${knownTile.name} <${clampedX.toInt()}, ${clampedY.toInt()}, ${clampedZ.toInt()}>..."
+                        )
+                    }
+                    lludpEngine.sendTeleportLocation(handle, targetVec)
+                    scheduleTeleportWatchdog(knownTile.name)
+                    showToast("Teleporting to ${knownTile.name} <${clampedX.toInt()}, ${clampedY.toInt()}, ${clampedZ.toInt()}>...")
+                }
+                targetRegion.equals(conn.regionName, ignoreCase = true) -> {
+                    pendingRegionTeleport = null
+                    val handle = LludpPackets.toRegionHandle(lastRegionGridX, lastRegionGridY)
+                    _state.update {
+                        it.copy(
+                            isTeleporting = true,
+                            teleportStatusMessage = "Teleporting within $targetRegion <${clampedX.toInt()}, ${clampedY.toInt()}, ${clampedZ.toInt()}>..."
+                        )
+                    }
+                    lludpEngine.sendTeleportLocation(handle, targetVec)
+                    scheduleTeleportWatchdog(targetRegion)
+                    showToast("Teleporting to $targetRegion <${clampedX.toInt()}, ${clampedY.toInt()}, ${clampedZ.toInt()}>...")
+                }
+                else -> {
+                    pendingRegionTeleport = PendingRegionTeleport(targetRegion, targetVec)
+                    _state.update {
+                        it.copy(
+                            isTeleporting = true,
+                            teleportStatusMessage = "Resolving region \"$targetRegion\" on world map..."
+                        )
+                    }
+                    lludpEngine.requestMapName(targetRegion)
+                    pendingTeleportTimeoutJob = viewModelScope.launch {
+                        delay(8000L)
+                        val stillPending = pendingRegionTeleport
+                        if (stillPending != null && stillPending.targetRegionName.equals(targetRegion, ignoreCase = true)) {
+                            pendingRegionTeleport = null
+                            failTeleport("Could not resolve region \"$targetRegion\" on the world map.")
+                        }
+                    }
+                    showToast("Resolving region \"$targetRegion\"...")
+                }
+            }
         } else {
             val self = avatars[selfAgentId] ?: return
-            val ground = terrain.sampleWorldHeight(clampedX, clampedY) + self.heightMeters * 0.50f
-            val targetZ = clampedZ.coerceAtLeast(ground)
-            avatars[selfAgentId] = self.copy(position = Vec3(clampedX, clampedY, targetZ), isFlying = targetZ > ground + 1f)
-            _state.update {
-                it.copy(
-                    avatarPosition = Vec3(clampedX, clampedY, targetZ),
-                    parcelName = regionName.ifBlank { it.parcelName }
+            val safeX = clampedX.coerceIn(4f, 252f)
+            val safeY = clampedY.coerceIn(4f, 252f)
+            val ground = terrain.sampleWorldHeight(safeX, safeY) + self.heightMeters * 0.50f
+            val targetZ = clampedZ.coerceIn(ground, 512f)
+            val nextPos = Vec3(safeX, safeY, targetZ)
+            avatars[selfAgentId] = self.copy(position = nextPos, isFlying = targetZ > ground + 1f, isSitting = false)
+            renderer.focusOverride = null
+            renderer.resetOrbitView(alignYaw = self.yaw)
+            _state.update { s ->
+                val updatedConn = (s.connection as? ConnectionState.LocalSandbox)?.copy(
+                    regionName = targetRegion.ifBlank { s.connection.regionName }
+                ) ?: s.connection
+                s.copy(
+                    connection = updatedConn,
+                    avatarPosition = nextPos,
+                    parcelName = targetRegion.ifBlank { s.parcelName },
+                    isSitting = false,
+                    isTeleporting = false,
+                    teleportStatusMessage = null
                 )
             }
             pushSceneSnapshot()
-            showToast("Teleported to $regionName <$x, $y, ${targetZ.toInt()}>")
+            showToast("Teleported to $targetRegion <${safeX.toInt()}, ${safeY.toInt()}, ${targetZ.toInt()}>")
         }
     }
 
     override fun teleportHome() {
-        teleportToRegion(currentRegionName(), 128, 124, 26)
+        val conn = _state.value.connection
+        if (conn is ConnectionState.Connected) {
+            pendingRegionTeleport = null
+            pendingTeleportTimeoutJob?.cancel()
+            _state.update {
+                it.copy(
+                    isTeleporting = true,
+                    teleportStatusMessage = "Teleporting Home..."
+                )
+            }
+            lludpEngine.sendTeleportHome()
+            scheduleTeleportWatchdog("Home")
+            showToast("Teleporting Home...")
+        } else {
+            teleportToRegion("Linkpoint Archipelago", 128, 124, 26)
+        }
+    }
+
+    override fun teleportToLandmark(itemOrAssetId: UUID, name: String) {
+        val entry = _state.value.inventoryEntries.firstOrNull {
+            it.id == itemOrAssetId || it.assetId == itemOrAssetId
+        }
+        val landmarkAssetId = entry?.assetId ?: itemOrAssetId
+        val label = name.trim().ifBlank { entry?.name ?: "Landmark" }
+
+        val conn = _state.value.connection
+        if (conn is ConnectionState.Connected) {
+            pendingRegionTeleport = null
+            pendingTeleportTimeoutJob?.cancel()
+            _state.update {
+                it.copy(
+                    isTeleporting = true,
+                    teleportStatusMessage = "Teleporting to $label..."
+                )
+            }
+            lludpEngine.sendTeleportLandmark(landmarkAssetId)
+            scheduleTeleportWatchdog(label)
+            showToast("Teleporting to $label...")
+        } else {
+            val (lx, ly, lz) = if (label.contains("Spire", ignoreCase = true)) {
+                Triple(148, 152, 34)
+            } else {
+                Triple(128, 124, 26)
+            }
+            teleportToRegion(label, lx, ly, lz)
+        }
     }
 
     override fun saveCurrentLandmark(name: String) {
@@ -2317,6 +3130,33 @@ class ViewerSessionViewModel(application: Application) : AndroidViewModel(applic
         viewModelScope.launch { cacheRepo.deleteLandmark(landmarkId) }
     }
 
+    override fun isAis3CofActive(): Boolean =
+        capabilityManager.hasAis3Support() && currentCofFolderId != null
+
+    override fun syncCurrentOutfitFolder() {
+        if (!capabilityManager.hasAis3Support()) return
+        viewModelScope.launch {
+            val fetched = capabilityManager.fetchCofLinks(currentCofFolderId)
+            if (fetched.isNotEmpty()) {
+                val resolvedCofFolder = fetched.folders.firstOrNull { it.isCurrentOutfitFolder }
+                    ?: fetched.folders.firstOrNull()
+                if (resolvedCofFolder != null && currentCofFolderId == null) {
+                    currentCofFolderId = resolvedCofFolder.folderId
+                }
+                fetched.links.forEach { link ->
+                    cofLinksByTargetItemId[link.linkedId] = link.linkItemId
+                }
+                val nextVer = currentCofFolderId?.let { fetched.categoryVersions[it] } ?: resolvedCofFolder?.version
+                _state.update { s ->
+                    s.copy(
+                        currentOutfitFolderId = currentCofFolderId ?: s.currentOutfitFolderId,
+                        cofVersion = nextVer ?: s.cofVersion
+                    )
+                }
+            }
+        }
+    }
+
     override fun toggleInventoryFolder(folderId: UUID) {
         val currentlyExpanded = folderId in _state.value.expandedFolderIds
         _state.update { s ->
@@ -2327,12 +3167,54 @@ class ViewerSessionViewModel(application: Application) : AndroidViewModel(applic
             viewModelScope.launch {
                 val fetched = capabilityManager.fetchFolderContents(folderId, selfAgentId)
                 if (fetched.isNotEmpty()) {
+                    if (folderId == currentCofFolderId) {
+                        fetched.links.forEach { link ->
+                            cofLinksByTargetItemId[link.linkedId] = link.linkItemId
+                        }
+                    }
                     _state.update { s ->
                         val existingIds = s.inventoryEntries.map { it.id }.toSet()
                         val newNodes = fetched.filterNot { it.itemId in existingIds }.map {
-                            InventoryEntry(it.itemId, it.parentId, it.name, false, it.assetType)
+                            InventoryEntry(
+                                id = it.itemId,
+                                parentId = it.parentId,
+                                name = it.name,
+                                isFolder = false,
+                                assetType = it.assetType,
+                                assetId = it.assetId
+                        val newFolders = fetched.folders.filterNot { it.folderId in existingIds }.map { folder ->
+                            if (folder.isCurrentOutfitFolder && currentCofFolderId == null) {
+                                currentCofFolderId = folder.folderId
+                            }
+                                id = folder.folderId,
+                                parentId = folder.parentId,
+                                name = folder.name,
+                                isFolder = true,
+                                assetType = folder.typeDefault,
+                                folderType = folder.typeDefault
+                            )
                         }
-                        s.copy(inventoryEntries = s.inventoryEntries + newNodes)
+                        val wornItemIds = wornWearablesByType.values.toSet() + cofLinksByTargetItemId.keys
+                        val newItems = fetched.items.filterNot { it.itemId in existingIds }.map { item ->
+                            val wType = item.wearableType
+                            InventoryEntry(
+                                id = item.itemId,
+                                parentId = item.parentId,
+                                name = item.name,
+                                isFolder = false,
+                                assetType = item.assetType,
+                                isWorn = item.itemId in wornItemIds,
+                                assetId = item.assetId,
+                                description = item.description,
+                                invType = item.invType,
+                                flags = item.flags,
+                                wearableType = wType
+                            )
+                        }
+                        s.copy(
+                            inventoryEntries = s.inventoryEntries + newFolders + newItems,
+                            currentOutfitFolderId = currentCofFolderId ?: s.currentOutfitFolderId
+                        )
                     }
                 }
             }
@@ -2341,54 +3223,678 @@ class ViewerSessionViewModel(application: Application) : AndroidViewModel(applic
 
     override fun toggleWearInventoryItem(itemId: UUID, targetHudSlot: Int?) {
         val entry = _state.value.inventoryEntries.firstOrNull { it.id == itemId } ?: return
-        val nextWorn = !entry.isWorn
-        val slot = targetHudSlot ?: if (entry.attachmentPoint > 0) entry.attachmentPoint else HudAttachmentPoint.TOP_CENTER.slotId
+        if (entry.isFolder) {
+            toggleInventoryFolder(itemId)
+            return
+        }
+        when (entry.assetType) {
+            SlWearableType.ASSET_TYPE_CLOTHING,
+            SlWearableType.ASSET_TYPE_BODYPART -> toggleSystemWearable(entry)
+            SlWearableType.ASSET_TYPE_NOTECARD -> openInventoryNotecard(itemId)
+            SlWearableType.ASSET_TYPE_TEXTURE -> openInventoryTexture(itemId)
+            SlWearableType.ASSET_TYPE_LANDMARK -> teleportToRegion(entry.name, 128, 128, 26)
+            else -> {
+                if (targetHudSlot != null) {
+                    attachObjectFromInventory(itemId, attachmentPoint = targetHudSlot, add = false)
+                } else if (entry.isWorn) {
+                    detachInventoryItem(itemId)
+                } else {
+                    attachObjectFromInventory(itemId, attachmentPoint = entry.attachmentPoint, add = false)
+                }
+            }
+        }
+    }
 
-        if (_state.value.connection is ConnectionState.Connected) {
-            if (nextWorn) lludpEngine.attachInventoryItem(itemId, slot, entry.name)
-            else lludpEngine.detachInventoryItem(itemId)
+    private fun toggleSystemWearable(entry: InventoryEntry) {
+        val wTypeCode = entry.wearableType
+            ?: SlWearableType.resolveWearableType(entry.assetType, entry.flags, entry.name)
+            ?: if (entry.assetType == SlWearableType.ASSET_TYPE_BODYPART) SlWearableType.SHAPE.code else SlWearableType.SHIRT.code
+        val wType = SlWearableType.fromCode(wTypeCode)
+        val isBodyPart = entry.assetType == SlWearableType.ASSET_TYPE_BODYPART || (wType?.isBodyPart == true)
+
+        if (entry.isWorn) {
+            if (isBodyPart) {
+                val slotName = wType?.label ?: "Body part"
+                showToast("$slotName is a required body part — wear another $slotName to replace it")
+                return
+            }
+            wornWearablesByType.remove(wTypeCode)
+            if (_state.value.connection is ConnectionState.Connected) {
+                val udpPayload = wornWearablesByType.entries.map { (wt, id) -> id to wt } + (UUID(0L, 0L) to wTypeCode)
+                val linkToRemove = cofLinksByTargetItemId.remove(entry.id)
+                val cofId = currentCofFolderId
+                if (capabilityManager.hasAis3Support() && cofId != null && linkToRemove != null) {
+                    viewModelScope.launch {
+                        val res = capabilityManager.syncWearableCofOrFallback(
+                            cofFolderId = cofId,
+                            linkToCreate = null,
+                            linkItemIdsToRemove = listOf(linkToRemove),
+                            onUdpFallback = { lludpEngine.sendAgentIsNowWearing(udpPayload) }
+                        )
+                        if (res.updatedCofVersion != null) {
+                            _state.update { it.copy(cofVersion = res.updatedCofVersion) }
+                        }
+                    }
+                } else {
+                    lludpEngine.sendAgentIsNowWearing(udpPayload)
+                }
+            }
+            _state.update { s ->
+                s.copy(
+                    inventoryEntries = s.inventoryEntries.map {
+                        if (it.id == entry.id) it.copy(isWorn = false) else it
+                    }
+                )
+            }
+            avatars[selfAgentId]?.let { selfAv ->
+                avatars[selfAgentId] = selfAv.copy(wearableCount = wornWearablesByType.size)
+            }
+            showToast("Took off ${entry.name}")
+            pushSceneSnapshot()
+        } else {
+            val previousItemId = wornWearablesByType.put(wTypeCode, entry.id)
+            if (_state.value.connection is ConnectionState.Connected) {
+                val udpPayload = wornWearablesByType.entries.map { (wt, id) -> id to wt }
+                val replacedLinkId = previousItemId?.let { cofLinksByTargetItemId.remove(it) }
+                val cofId = currentCofFolderId
+                if (capabilityManager.hasAis3Support() && cofId != null) {
+                    val linkReq = AisLinkRequest(
+                        linkedId = entry.id,
+                        assetType = SlAssetType.LINK,
+                        inventoryType = SlInventoryType.WEARABLE,
+                        name = entry.name,
+                        description = CapabilityManager.buildCofOrderDescription(wTypeCode, 0)
+                    )
+                    viewModelScope.launch {
+                        val res = capabilityManager.syncWearableCofOrFallback(
+                            cofFolderId = cofId,
+                            linkToCreate = linkReq,
+                            linkItemIdsToRemove = listOfNotNull(replacedLinkId),
+                            onUdpFallback = { lludpEngine.sendAgentIsNowWearing(udpPayload) }
+                        )
+                        if (res.createdLinkItemId != null) {
+                            cofLinksByTargetItemId[entry.id] = res.createdLinkItemId
+                        }
+                        if (res.updatedCofVersion != null) {
+                            _state.update { it.copy(cofVersion = res.updatedCofVersion) }
+                        }
+                    }
+                } else {
+                    lludpEngine.sendAgentIsNowWearing(udpPayload)
+                }
+            }
+            _state.update { s ->
+                s.copy(
+                    inventoryEntries = s.inventoryEntries.map {
+                        when {
+                            it.id == entry.id -> it.copy(isWorn = true, wearableType = wTypeCode, attachmentPoint = 0)
+                            previousItemId != null && it.id == previousItemId -> it.copy(isWorn = false)
+                            it.isWorn && (it.assetType == SlWearableType.ASSET_TYPE_CLOTHING || it.assetType == SlWearableType.ASSET_TYPE_BODYPART) &&
+                                (it.wearableType ?: SlWearableType.resolveWearableType(it.assetType, it.flags, it.name)) == wTypeCode ->
+                                it.copy(isWorn = false)
+                            else -> it
+                        }
+                    }
+                )
+            }
+            avatars[selfAgentId]?.let { selfAv ->
+                avatars[selfAgentId] = selfAv.copy(wearableCount = wornWearablesByType.size)
+            }
+            val layerLabel = wType?.label ?: if (isBodyPart) "Body Part" else "Clothing"
+            showToast("Wearing ${entry.name} ($layerLabel)")
+            pushSceneSnapshot()
+        }
+    }
+
+    override fun attachObjectFromInventory(itemId: UUID, attachmentPoint: Int, add: Boolean) {
+        val entry = _state.value.inventoryEntries.firstOrNull { it.id == itemId } ?: return
+        if (entry.isFolder) return
+        if (entry.assetType == SlWearableType.ASSET_TYPE_CLOTHING || entry.assetType == SlWearableType.ASSET_TYPE_BODYPART) {
+            toggleSystemWearable(entry)
+            return
         }
 
-        // Reflect HUD attachment immediately in the Pass-2 OpenGL HUD layer
-        if (slot in 31..38) {
-            val existingHud = manualHudAttachments.values.firstOrNull { it.uuid == itemId }
-            if (nextWorn && existingHud == null) {
-                val id = 9100 + slot
-                manualHudAttachments[id] = SceneObject(
-                    localId = id,
-                    uuid = itemId,
-                    name = entry.name,
-                    description = "Attached from Inventory to Slot $slot",
-                    attachmentPoint = slot,
-                    isFullbright = true,
-                    isScripted = true,
-                    color = ColorRgba(0.10f, 0.16f, 0.24f, 0.90f)
-                )
-            } else if (!nextWorn && existingHud != null) {
-                manualHudAttachments.remove(existingHud.localId)
+        val resolvedPoint = when {
+            attachmentPoint > 0 -> attachmentPoint
+            entry.attachmentPoint > 0 -> entry.attachmentPoint
+            entry.name.contains("HUD", ignoreCase = true) -> HudAttachmentPoint.TOP_CENTER.slotId
+            else -> 0
+        }
+
+        if (_state.value.connection is ConnectionState.Connected) {
+            lludpEngine.attachInventoryItem(itemId, resolvedPoint, entry.name, append = add)
+            val cofId = currentCofFolderId
+            if (capabilityManager.hasAis3Support() && cofId != null) {
+                val invType = if (entry.invType == SlInventoryType.ATTACHMENT.code) {
+                    SlInventoryType.ATTACHMENT
+                } else {
+                    SlInventoryType.OBJECT
+                }
+                viewModelScope.launch {
+                    val created = capabilityManager.createCofLink(
+                        cofFolderId = cofId,
+                        targetItemId = itemId,
+                        inventoryType = invType,
+                        name = entry.name,
+                        description = entry.description
+                    )
+                    created.createdLinks.firstOrNull()?.let { cofLinksByTargetItemId[itemId] = it.linkItemId }
+                    if (capabilityManager.hasCofVersionSupport()) {
+                        capabilityManager.incrementCofVersion()?.let { v ->
+                            _state.update { it.copy(cofVersion = v) }
+                        }
+                    }
+                }
             }
+        }
+
+        val replacedIds = mutableSetOf<UUID>()
+        if (!add && resolvedPoint > 0) {
+            _state.value.inventoryEntries.forEach { other ->
+                if (!other.isFolder && other.id != itemId && other.isWorn &&
+                    other.assetType == SlWearableType.ASSET_TYPE_OBJECT &&
+                    other.attachmentPoint == resolvedPoint
+                ) {
+                    replacedIds.add(other.id)
+                }
+            }
+        }
+
+        // Remove any prior HUD proxy for this item or any replaced items on the same slot
+        val toRemoveHudKeys = manualHudAttachments.entries
+            .filter { (_, obj) -> obj.uuid == itemId || obj.uuid in replacedIds }
+            .map { it.key }
+        toRemoveHudKeys.forEach { manualHudAttachments.remove(it) }
+
+        if (resolvedPoint in 31..38) {
+            val localId = nextManualAttachmentLocalId.getAndIncrement()
+            manualHudAttachments[localId] = SceneObject(
+                localId = localId,
+                uuid = itemId,
+                name = entry.name,
+                description = if (add) "Added to HUD Slot $resolvedPoint" else "Attached to HUD Slot $resolvedPoint",
+                attachmentPoint = resolvedPoint,
+                isFullbright = true,
+                isScripted = true,
+                color = ColorRgba(0.10f, 0.16f, 0.24f, 0.90f)
+            )
         }
 
         _state.update { s ->
             s.copy(
                 inventoryEntries = s.inventoryEntries.map {
-                    if (it.id == itemId) it.copy(isWorn = nextWorn, attachmentPoint = if (nextWorn) slot else it.attachmentPoint) else it
+                    when {
+                        it.id == itemId -> it.copy(isWorn = true, attachmentPoint = resolvedPoint)
+                        it.id in replacedIds -> it.copy(isWorn = false)
+                        else -> it
+                    }
                 }
             )
         }
-        showToast(if (nextWorn) "Attached ${entry.name} (Slot $slot)" else "Detached ${entry.name}")
+
+        val actionVerb = if (add) "Added" else "Attached"
+        val pointSuffix = when {
+            resolvedPoint in 31..38 -> " (HUD Slot $resolvedPoint)"
+            resolvedPoint > 0 -> " (Point $resolvedPoint)"
+            else -> ""
+        }
+        showToast("$actionVerb ${entry.name}$pointSuffix")
         pushSceneSnapshot()
     }
 
-    override fun respondScriptDialog(buttonLabel: String, channel: Int) {
+    override fun detachInventoryItem(itemId: UUID) {
+        val entry = _state.value.inventoryEntries.firstOrNull { it.id == itemId } ?: return
+        if (!entry.isWorn) return
+        if (entry.assetType == SlWearableType.ASSET_TYPE_CLOTHING || entry.assetType == SlWearableType.ASSET_TYPE_BODYPART) {
+            toggleSystemWearable(entry)
+            return
+        }
+
         if (_state.value.connection is ConnectionState.Connected) {
-            lludpEngine.sendChat(buttonLabel, 1, channel)
+            lludpEngine.detachInventoryItem(itemId)
+            val linkToRemove = cofLinksByTargetItemId.remove(itemId)
+            if (capabilityManager.hasAis3Support() && linkToRemove != null) {
+                viewModelScope.launch {
+                    capabilityManager.removeInventoryItem(linkToRemove)
+                    if (capabilityManager.hasCofVersionSupport()) {
+                        capabilityManager.incrementCofVersion()?.let { v ->
+                            _state.update { it.copy(cofVersion = v) }
+                        }
+                    }
+                }
+            }
+        }
+
+        val matchingHudKeys = manualHudAttachments.entries
+            .filter { (_, obj) -> obj.uuid == itemId }
+            .map { it.key }
+        matchingHudKeys.forEach { manualHudAttachments.remove(it) }
+
+        _state.update { s ->
+            s.copy(
+                inventoryEntries = s.inventoryEntries.map {
+                    if (it.id == itemId) it.copy(isWorn = false) else it
+                }
+            )
+        }
+        showToast("Detached ${entry.name}")
+        pushSceneSnapshot()
+    }
+
+    override fun openInventoryNotecard(itemId: UUID) {
+        val entry = _state.value.inventoryEntries.firstOrNull { it.id == itemId && !it.isFolder } ?: return
+        val assetId = entry.assetId
+        val cached = assetId?.let { assetManager.getCachedNotecard(it) }
+        if (cached != null) {
+            _state.update {
+                it.copy(
+                    activeTexturePreview = null,
+                    activeNotecard = NotecardViewerState(
+                        itemId = entry.id,
+                        assetId = assetId,
+                        title = entry.name,
+                        description = entry.description,
+                        body = cached,
+                        isLoading = false
+                    )
+                )
+            }
+            return
+        }
+
+        if (_state.value.connection is ConnectionState.LocalSandbox) {
+            val fallbackBody = buildString {
+                appendLine("=== ${entry.name} ===")
+                if (entry.description.isNotBlank()) appendLine(entry.description)
+                appendLine()
+                appendLine("Viewing local sandbox notecard preview in Linkpoint.")
+            }.trimEnd()
+            _state.update {
+                it.copy(
+                    activeTexturePreview = null,
+                    activeNotecard = NotecardViewerState(
+                        itemId = entry.id,
+                        assetId = assetId,
+                        title = entry.name,
+                        description = entry.description,
+                        body = fallbackBody,
+                        isLoading = false
+                    )
+                )
+            }
+            return
+        }
+
+        if (assetId == null) {
+            _state.update {
+                it.copy(
+                    activeTexturePreview = null,
+                    activeNotecard = NotecardViewerState(
+                        itemId = entry.id,
+                        assetId = null,
+                        title = entry.name,
+                        description = entry.description,
+                        isLoading = false,
+                        error = "Notecard asset UUID is unavailable (restricted permissions or unseeded item)."
+                    )
+                )
+            }
+            return
+        }
+
+        _state.update {
+            it.copy(
+                activeTexturePreview = null,
+                activeNotecard = NotecardViewerState(
+                    itemId = entry.id,
+                    assetId = assetId,
+                    title = entry.name,
+                    description = entry.description,
+                    isLoading = true
+                )
+            )
+        }
+
+        viewModelScope.launch {
+            val text = assetManager.fetchNotecard(assetId)
+            _state.update { s ->
+                val cur = s.activeNotecard
+                if (cur?.itemId != entry.id) return@update s
+                if (text != null) {
+                    s.copy(activeNotecard = cur.copy(body = text, isLoading = false, error = null))
+                } else {
+                    s.copy(
+                        activeNotecard = cur.copy(
+                            isLoading = false,
+                            error = "Unable to stream notecard via ViewerAsset capability."
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    override fun dismissNotecardViewer() {
+        _state.update { it.copy(activeNotecard = null) }
+    }
+
+    override fun openInventoryTexture(itemId: UUID) {
+        val entry = _state.value.inventoryEntries.firstOrNull { it.id == itemId && !it.isFolder } ?: return
+        val texId = entry.assetId
+        val cached = texId?.let { assetManager.getCachedTexture(it) }
+        if (cached != null) {
+            _state.update {
+                it.copy(
+                    activeNotecard = null,
+                    activeTexturePreview = TexturePreviewState(
+                        itemId = entry.id,
+                        textureId = texId,
+                        title = entry.name,
+                        description = entry.description,
+                        isLoading = false
+                    )
+                )
+            }
+            return
+        }
+
+        if (texId == null) {
+            _state.update {
+                it.copy(
+                    activeNotecard = null,
+                    activeTexturePreview = TexturePreviewState(
+                        itemId = entry.id,
+                        textureId = null,
+                        title = entry.name,
+                        description = entry.description,
+                        isLoading = false,
+                        error = "Texture asset UUID is unavailable (restricted permissions)."
+                    )
+                )
+            }
+            return
+        }
+
+        if (_state.value.connection is ConnectionState.LocalSandbox) {
+            buildProceduralPreviewBitmap(texId, neonVariant = entry.name.contains("Neon", ignoreCase = true))?.let { bmp ->
+                assetManager.putCachedTexture(texId, bmp)
+            }
+            _state.update {
+                it.copy(
+                    activeNotecard = null,
+                    activeTexturePreview = TexturePreviewState(
+                        itemId = entry.id,
+                        textureId = texId,
+                        title = entry.name,
+                        description = entry.description,
+                        isLoading = false
+                    )
+                )
+            }
+            return
+        }
+
+        _state.update {
+            it.copy(
+                activeNotecard = null,
+                activeTexturePreview = TexturePreviewState(
+                    itemId = entry.id,
+                    textureId = texId,
+                    title = entry.name,
+                    description = entry.description,
+                    isLoading = true
+                )
+            )
+        }
+        assetManager.retryFailedAsset(texId)
+        assetManager.requestTexture(texId, highPriority = true)
+    }
+
+    override fun dismissTexturePreview() {
+        _state.update { it.copy(activeTexturePreview = null) }
+    }
+
+    private fun seedSandboxPreviewAssets(
+        welcomeNotecardAssetId: UUID,
+        lslGuideNotecardAssetId: UUID,
+        mosaicTextureAssetId: UUID,
+        neonGridTextureAssetId: UUID
+    ) {
+        val welcomeBody = """
+            Welcome to Linkpoint — Phase 2 Second Life Viewer Parity!
+
+            • Nested Subfolders: Expand Clothing → Outerwear or Objects & HUDs → Avatar HUD Attachments to browse multi-level inventory trees.
+            • System Wearables (Clothing & Body Parts): Wearing or taking off system layers dispatches AgentIsNowWearing (0xFFFF017F) without rezzing 3D HUD prims.
+            • 3D Objects & HUDs: Choose Add (0x80 bitflag to stack multiple attachments), Wear (replace on point), HUD 31–38 slot picker, or Detach.
+            • Asset Viewers: Tap any Notecard or Texture to inspect streamed ViewerAsset content right inside the Inventory floater.
+        """.trimIndent()
+        val welcomeLinden = "Linden text version 2\n{\nLLEmbeddedItems version 1\n{\ncount 0\n}\nText length ${welcomeBody.toByteArray(Charsets.UTF_8).size}\n$welcomeBody\n}"
+        assetManager.putCachedNotecard(welcomeNotecardAssetId, welcomeLinden)
+
+        val lslBody = """
+            // Linkpoint HUD & Attachment Protocol Quick Reference
+            // HUD Attachment Points:
+            //   31 = Center 2     | 35 = Top Center
+            //   32 = Top Right    | 36 = Top Left
+            //   33 = Center       | 37 = Bottom Left
+            //   34 = Bottom       | 38 = Bottom Right
+
+            default
+            {
+                attach(key id)
+                {
+                    if (id != NULL_KEY) {
+                        llOwnerSay("Attached on slot " + (string)llGetAttached());
+                    }
+                }
+            }
+        """.trimIndent()
+        val lslLinden = "Linden text version 2\n{\nLLEmbeddedItems version 1\n{\ncount 0\n}\nBody length ${lslBody.toByteArray(Charsets.UTF_8).size}\n$lslBody\n}"
+        assetManager.putCachedNotecard(lslGuideNotecardAssetId, lslLinden)
+
+        buildProceduralPreviewBitmap(mosaicTextureAssetId, neonVariant = false)?.let {
+            assetManager.putCachedTexture(mosaicTextureAssetId, it)
+        }
+        buildProceduralPreviewBitmap(neonGridTextureAssetId, neonVariant = true)?.let {
+            assetManager.putCachedTexture(neonGridTextureAssetId, it)
+        }
+    }
+
+    private fun buildProceduralPreviewBitmap(seedId: UUID, neonVariant: Boolean): Bitmap? = runCatching {
+        val size = 128
+        val pixels = IntArray(size * size)
+        val seedTint = (seedId.leastSignificantBits.toInt() and 0x3F)
+        for (y in 0 until size) {
+            for (x in 0 until size) {
+                val color = if (neonVariant) {
+                    val onMajorGrid = (x % 32 == 0) || (y % 32 == 0)
+                    val onMinorGrid = (x % 8 == 0) || (y % 8 == 0)
+                    val dx = x - size / 2
+                    val dy = y - size / 2
+                    val ring = kotlin.math.abs(kotlin.math.sqrt((dx * dx + dy * dy).toDouble()).toInt() - 42) <= 2
+                    when {
+                        ring -> android.graphics.Color.argb(255, 255, 184, 77)
+                        onMajorGrid -> android.graphics.Color.argb(255, 36, 224, 255)
+                        onMinorGrid -> android.graphics.Color.argb(220, 22, 92, 128)
+                        else -> android.graphics.Color.argb(195, 10, 24, 38)
+                    }
+                } else {
+                    val tileX = x / 16
+                    val tileY = y / 16
+                    val grout = (x % 16 == 0) || (y % 16 == 0)
+                    val inlay = ((tileX + tileY) % 4 == 0) && (x % 16 in 4..11) && (y % 16 in 4..11)
+                    when {
+                        grout -> android.graphics.Color.argb(255, 24, 34, 46)
+                        inlay -> android.graphics.Color.argb(255, 42, 198, 226)
+                        (tileX + tileY) % 2 == 0 -> android.graphics.Color.argb(255, 74 + seedTint / 2, 90, 108)
+                        else -> android.graphics.Color.argb(255, 56, 70, 86 + seedTint / 2)
+                    }
+                }
+                pixels[y * size + x] = color
+            }
+        }
+        Bitmap.createBitmap(pixels, size, size, Bitmap.Config.ARGB_8888)
+    }.getOrNull()
+
+    override fun respondScriptDialog(buttonLabel: String, channel: Int) {
+        val currentDialog = _state.value.scriptDialog
+        val payload = if (currentDialog?.isTextBox == true) {
+            val bytes = buttonLabel.toByteArray(Charsets.UTF_8)
+            if (bytes.size <= 250) buttonLabel else String(bytes, 0, 250, Charsets.UTF_8)
+        } else {
+            buttonLabel
+        }
+        setTextInputFocused(false)
+        if (_state.value.connection is ConnectionState.Connected) {
+            lludpEngine.sendChat(payload, 1, channel)
+        } else if (_state.value.connection is ConnectionState.LocalSandbox) {
+            appendLocalChat(
+                ChatMessage(
+                    speaker = selfAvatarName,
+                    text = "[ch $channel] $payload",
+                    channel = channel,
+                    isSystem = true
+                )
+            )
+            showToast("Submitted to ${currentDialog?.objectName ?: "Script"} on ch $channel")
         }
         _state.update { it.copy(scriptDialog = null) }
     }
 
     override fun dismissScriptDialog() {
+        setTextInputFocused(false)
         _state.update { it.copy(scriptDialog = null) }
+    }
+
+    override fun respondScriptPermission(grant: Boolean) {
+        val prompt = _state.value.scriptQuestion ?: return
+        val answerMask = ScriptAndEconomyProtocol.resolveScriptAnswerQuestions(prompt.questions, grant)
+        if (_state.value.connection is ConnectionState.Connected) {
+            lludpEngine.sendScriptAnswerYes(prompt.taskId, prompt.itemId, answerMask)
+        }
+        _state.update { it.copy(scriptQuestion = null) }
+        val statusMsg = if (grant) {
+            "Granted script permissions to ${prompt.objectName}"
+        } else {
+            "Denied script permissions for ${prompt.objectName}"
+        }
+        appendLocalChat(ChatMessage(speaker = "Permissions", text = statusMsg, isSystem = true))
+        showToast(statusMsg)
+    }
+
+    override fun dismissScriptPermission() {
+        respondScriptPermission(grant = false)
+    }
+
+    override fun requestBalanceRefresh() {
+        when (_state.value.connection) {
+            is ConnectionState.Connected -> {
+                lludpEngine.requestMoneyBalance()
+                showToast("Refreshing L$ balance…")
+            }
+            is ConnectionState.LocalSandbox -> {
+                val bal = _state.value.lindenBalance ?: ScriptAndEconomyProtocol.SANDBOX_DEFAULT_BALANCE
+                showToast("Sandbox Demo Balance: ${ScriptAndEconomyProtocol.formatLindenAmount(bal)}")
+            }
+            else -> Unit
+        }
+    }
+
+    override fun payAvatar(targetAvatarId: UUID, targetName: String, amount: Int, description: String) {
+        executePayment(
+            destId = targetAvatarId,
+            recipientLabel = targetName.ifBlank { "Resident" },
+            amount = amount,
+            transactionType = ScriptAndEconomyProtocol.TRANS_PAY_GIFT,
+            description = description
+        )
+    }
+
+    override fun payObject(targetObject: SceneObject, amount: Int, description: String) {
+        executePayment(
+            destId = targetObject.uuid,
+            recipientLabel = targetObject.name.ifBlank { "Object #${targetObject.localId}" },
+            amount = amount,
+            transactionType = ScriptAndEconomyProtocol.TRANS_PAY_OBJECT,
+            description = description
+        )
+    }
+
+    private fun executePayment(
+        destId: UUID,
+        recipientLabel: String,
+        amount: Int,
+        transactionType: Int,
+        description: String
+    ) {
+        setTextInputFocused(false)
+        if (amount <= 0) {
+            showToast("Enter an L$ amount greater than 0")
+            return
+        }
+        val cleanNote = description.trim()
+        val formattedAmount = ScriptAndEconomyProtocol.formatLindenAmount(amount)
+        when (_state.value.connection) {
+            is ConnectionState.Connected -> {
+                val knownBalance = _state.value.lindenBalance
+                if (knownBalance != null && amount > knownBalance) {
+                    showToast("Insufficient balance (${ScriptAndEconomyProtocol.formatLindenAmount(knownBalance)})")
+                    return
+                }
+                lludpEngine.sendMoneyTransfer(
+                    destId = destId,
+                    amount = amount,
+                    transactionType = transactionType,
+                    description = cleanNote
+                )
+                val noteSuffix = if (cleanNote.isNotEmpty()) " — \"$cleanNote\"" else ""
+                appendLocalChat(
+                    ChatMessage(
+                        speaker = "Economy",
+                        text = "Sent $formattedAmount to $recipientLabel$noteSuffix",
+                        isSystem = true
+                    )
+                )
+                showToast("Sending $formattedAmount to $recipientLabel…")
+            }
+            is ConnectionState.LocalSandbox -> {
+                val current = _state.value.lindenBalance ?: ScriptAndEconomyProtocol.SANDBOX_DEFAULT_BALANCE
+                if (amount > current) {
+                    showToast("Insufficient sandbox balance (${ScriptAndEconomyProtocol.formatLindenAmount(current)})")
+                    return
+                }
+                val nextBalance = current - amount
+                val noteSuffix = if (cleanNote.isNotEmpty()) " — \"$cleanNote\"" else ""
+                _state.update { it.copy(lindenBalance = nextBalance) }
+                appendLocalChat(
+                    ChatMessage(
+                        speaker = "Economy",
+                        text = "Paid $formattedAmount to $recipientLabel$noteSuffix (Balance: ${ScriptAndEconomyProtocol.formatLindenAmount(nextBalance)})",
+                        isSystem = true
+                    )
+                )
+                showToast("Paid $formattedAmount to $recipientLabel")
+            }
+            else -> {
+                showToast("Connect to a grid or enter Local Sandbox to send L$")
+            }
+        }
+    }
+
+    private fun handleMoneyBalanceUpdate(moneyBalance: Int, transactionSuccess: Boolean, description: String) {
+        _state.update { it.copy(lindenBalance = moneyBalance) }
+        if (description.isNotBlank()) {
+            appendLocalChat(
+                ChatMessage(
+                    speaker = "Economy",
+                    text = description,
+                    isSystem = true
+                )
+            )
+            showToast(description)
+        } else if (!transactionSuccess) {
+            showToast("L$ transaction could not be completed")
+        }
     }
 
     override fun dismissToast() {

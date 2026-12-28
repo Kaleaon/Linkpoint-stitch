@@ -10,6 +10,8 @@ import com.example.linkpoint.designsystem.DockToolId
 import com.example.linkpoint.designsystem.JoystickSide
 import com.example.linkpoint.designsystem.TelemetryPosition
 import com.example.linkpoint.designsystem.UiDensity
+import com.example.linkpoint.protocol.LludpPackets.NeighborSimulatorEndpoint
+import com.example.linkpoint.protocol.SimulatorFeatures
 import com.example.linkpoint.scene.CameraMode
 import com.example.linkpoint.scene.EnvironmentPreset
 import com.example.linkpoint.scene.HudHitResult
@@ -85,12 +87,30 @@ interface ViewerClient {
     fun searchMapRegions(query: String)
     fun teleportToRegion(regionName: String, x: Int, y: Int, z: Int)
     fun teleportHome()
+    fun teleportToLandmark(itemOrAssetId: UUID, name: String = "Landmark")
+    fun openSlurl(slurl: String)
+    fun refreshSimulatorFeatures() {}
+    fun getSimulatorFeatures(): SimulatorFeatures? = null
+    fun getNeighborSimulators(): Map<Long, NeighborSimulatorEndpoint> = emptyMap()
     fun saveCurrentLandmark(name: String)
     fun deleteLandmark(landmarkId: String)
     fun toggleInventoryFolder(folderId: UUID)
     fun toggleWearInventoryItem(itemId: UUID, targetHudSlot: Int? = null)
+    fun attachObjectFromInventory(itemId: UUID, attachmentPoint: Int = 0, add: Boolean = false) {}
+    fun detachInventoryItem(itemId: UUID) {}
+    fun syncCurrentOutfitFolder() {}
+    fun isAis3CofActive(): Boolean = false
+    fun openInventoryNotecard(itemId: UUID) {}
+    fun dismissNotecardViewer() {}
+    fun openInventoryTexture(itemId: UUID) {}
+    fun dismissTexturePreview() {}
     fun respondScriptDialog(buttonLabel: String, channel: Int)
     fun dismissScriptDialog()
+    fun respondScriptPermission(grant: Boolean)
+    fun dismissScriptPermission()
+    fun requestBalanceRefresh()
+    fun payAvatar(targetAvatarId: UUID, targetName: String, amount: Int, description: String = "")
+    fun payObject(targetObject: SceneObject, amount: Int, description: String = "")
     fun dismissToast()
 
     // Personal Layout & Multi-Language Design Studio
