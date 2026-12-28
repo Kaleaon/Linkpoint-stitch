@@ -108,7 +108,17 @@ sealed class SimEvent {
         val position: Vec3,
         val rotation: Quat,
         val scale: Vec3,
-        val textureEntry: ParsedTextureEntry
+        val textureEntry: ParsedTextureEntry,
+        val parentId: Int = 0
+    ) : SimEvent()
+    data class AvatarAnimationsUpdated(
+        val agentId: UUID,
+        val animations: List<LludpPackets.AvatarAnimationEntry>,
+        val sourceObjectIds: List<UUID> = emptyList()
+    ) : SimEvent()
+    data class ObjectAnimationsUpdated(
+        val objectId: UUID,
+        val animations: List<LludpPackets.AvatarAnimationEntry>
     ) : SimEvent()
     data class TerseObjectUpdated(
         val localId: Int,
@@ -136,7 +146,8 @@ sealed class SimEvent {
     data class AgentWearablesReceived(
         val agentId: UUID,
         val wearableCount: Int,
-        val wearableAssetIds: List<Pair<Int, UUID>>
+        val wearableAssetIds: List<Pair<Int, UUID>>,
+        val wearableItems: List<Triple<Int, UUID, UUID>> = emptyList()
     ) : SimEvent()
     data class UuidNamesResolved(val names: Map<UUID, String>) : SimEvent()
     data class ObjectKilled(val localId: Int) : SimEvent()
@@ -148,9 +159,57 @@ sealed class SimEvent {
         val description: String
     ) : SimEvent()
 
+    data class ScriptQuestionReceived(
+        val taskId: UUID,
+        val itemId: UUID,
+        val objectName: String,
+        val objectOwner: String,
+        val questions: Int,
+        val permissions: List<ScriptAndEconomyProtocol.LslPermissionInfo>,
+        val hasDebitPermission: Boolean,
+        val experienceId: UUID = UUID(0L, 0L)
+    ) : SimEvent()
+
+    data class ScriptDialogReceived(
+        val objectId: UUID,
+        val objectName: String,
+        val ownerName: String,
+        val message: String,
+        val buttons: List<String>,
+        val channel: Int,
+        val isTextBox: Boolean
+    ) : SimEvent()
+
+    data class MoneyBalanceReceived(
+        val moneyBalance: Int,
+        val transactionSuccess: Boolean,
+        val description: String,
+        val amount: Int = 0,
+        val transactionType: Int = 0
+    ) : SimEvent()
+
     data class CoarseLocationsUpdated(val locations: List<Vec3>) : SimEvent()
     data class TerrainPatchReceived(val patchX: Int, val patchY: Int, val avgHeight: Float) : SimEvent()
     data class MapBlockReceived(val x: Int, val y: Int, val name: String, val access: Int, val agents: Int) : SimEvent()
+    data class MapSearchNotFound(val queryName: String) : SimEvent()
+    data class TeleportProgressReceived(val flags: Int, val message: String) : SimEvent()
+    data class TeleportFailedReceived(val reason: String, val alertMessages: List<String> = emptyList()) : SimEvent()
+    data class TeleportLocalReceived(
+        val locationId: Int,
+        val position: Vec3,
+        val lookAt: Vec3,
+        val flags: Int
+    ) : SimEvent()
+    data class EnableSimulatorReceived(
+        val regionHandle: Long,
+        val simIp: String,
+        val simPort: Int
+    ) : SimEvent()
+    data class DisableSimulatorReceived(
+        val simIp: String,
+        val simPort: Int,
+        val regionHandle: Long = 0L
+    ) : SimEvent()
     data class PingUpdated(val pingMs: Int) : SimEvent()
     data class CircuitHealthChanged(
         val status: LayerHealthStatus,
@@ -190,6 +249,7 @@ class LludpCircuitEngine {
     private var circuitCode: Int = 0
 
     private val seqCounter = AtomicInteger(1)
+    private val circuitGeneration = AtomicInteger(0)
     private val running = AtomicBoolean(false)
     private val handshakeCompleted = AtomicBoolean(false)
     private val packetsTx = AtomicLong(0L)
@@ -199,9 +259,12 @@ class LludpCircuitEngine {
 
     private val pendingAcks = ConcurrentLinkedQueue<Int>()
     private val unackedReliable = ConcurrentHashMap<Int, Pair<Long, ByteArray>>()
+    private val neighborSimulators = ConcurrentHashMap<Long, LludpPackets.NeighborSimulatorEndpoint>()
     private var circuitJob: Job? = null
     private var heartbeatJob: Job? = null
     private var lastPingSentMs: Long = 0L
+
+    fun getNeighborSimulators(): Map<Long, LludpPackets.NeighborSimulatorEndpoint> = neighborSimulators.toMap()
 
     @Volatile var avatarPos = Vec3(128f, 128f, 25f)
     @Volatile var avatarYaw = 0f
@@ -251,9 +314,87 @@ class LludpCircuitEngine {
         lastRxTimestampMs.set(0L)
 
         running.set(true)
+        val gen = circuitGeneration.incrementAndGet()
         circuitJob = scope.launch {
-            runCircuitWithRecovery()
+            runCircuitWithRecovery(gen)
         }
+    }
+
+    /**
+     * Switches the active LLUDP circuit to a destination simulator during inter-region
+     * `TeleportFinish` or `CrossedRegion` handoff without sending `LogoutRequest` to the
+     * departing simulator, then performs `UseCircuitCode` + `CompleteAgentMovement` + `AgentThrottle`.
+     */
+    fun switchSimulator(
+        newSimIp: String,
+        newSimPort: Int,
+        newSeedCapability: String? = null,
+        newRegionHandle: Long = 0L,
+        newCircuitCode: Int = this.circuitCode,
+        newSessionId: UUID = this.sessionId,
+        newAgentId: UUID = this.agentId
+    ): Boolean {
+        if (newSimIp.isBlank() || newSimPort !in 1..65535) {
+            val msg = "Invalid destination simulator UDP endpoint: $newSimIp:$newSimPort"
+            ProtocolAuditLogger.logError("[HANDSHAKE] $msg")
+            _events.tryEmit(SimEvent.ProtocolAuditLog("[HANDSHAKE ERROR] $msg"))
+            _events.tryEmit(SimEvent.CircuitError(msg, NetworkErrorCategory.CIRCUIT_UNREACHABLE, msg))
+            return false
+        }
+        if (newAgentId == ProtocolAuditLogger.ZERO_UUID ||
+            newSessionId == ProtocolAuditLogger.ZERO_UUID ||
+            newCircuitCode == 0
+        ) {
+            val msg = "Cannot switch simulator without active circuit credentials"
+            ProtocolAuditLogger.logError("[HANDSHAKE] $msg")
+            _events.tryEmit(SimEvent.ProtocolAuditLog("[HANDSHAKE ERROR] $msg"))
+            return false
+        }
+
+        // Tear down departing simulator circuit quietly (never send LogoutRequest during handoff)
+        running.set(false)
+        handshakeCompleted.set(false)
+        heartbeatJob?.cancel()
+        circuitJob?.cancel()
+        runCatching { socket?.close() }
+        socket = null
+        unackedReliable.clear()
+        pendingAcks.clear()
+        if (newRegionHandle != 0L) {
+            neighborSimulators.remove(newRegionHandle)
+        }
+
+        agentId = newAgentId
+        sessionId = newSessionId
+        circuitCode = newCircuitCode
+        simIpString = newSimIp
+        simPort = newSimPort
+
+        lastSession = lastSession?.let { prev ->
+            prev.copy(
+                simIp = newSimIp,
+                simPort = newSimPort,
+                circuitCode = newCircuitCode,
+                sessionId = newSessionId,
+                agentId = newAgentId,
+                seedCapability = newSeedCapability?.takeIf { it.isNotBlank() } ?: prev.seedCapability,
+                regionX = if (newRegionHandle != 0L) LludpPackets.regionHandleToGridX(newRegionHandle) * 256 else prev.regionX,
+                regionY = if (newRegionHandle != 0L) LludpPackets.regionHandleToGridY(newRegionHandle) * 256 else prev.regionY
+            )
+        }
+
+        seqCounter.set(1)
+        packetsTx.set(0L)
+        packetsRx.set(0L)
+        consecutiveSendErrors.set(0)
+        lastRxTimestampMs.set(0L)
+
+        running.set(true)
+        val gen = circuitGeneration.incrementAndGet()
+        circuitJob = scope.launch {
+            runCircuitWithRecovery(gen)
+        }
+        return true
     }
 
     /**
@@ -265,11 +406,12 @@ class LludpCircuitEngine {
         return true
     }
 
-    private suspend fun runCircuitWithRecovery() {
+    private suspend fun runCircuitWithRecovery(gen: Int) {
         val retryPolicy = RetryPolicy(maxAttempts = MAX_CIRCUIT_RETRIES, initialDelayMs = 1500L, maxDelayMs = 6000L)
         var attempt = 1
 
-        while (running.get() && attempt <= MAX_CIRCUIT_RETRIES) {
+        while (running.get() && circuitGeneration.get() == gen && attempt <= MAX_CIRCUIT_RETRIES) {
+            var openedSocket: DatagramSocket? = null
             try {
                 emitHealth(
                     status = if (attempt == 1) LayerHealthStatus.CONNECTING else LayerHealthStatus.RETRYING,
@@ -277,29 +419,36 @@ class LludpCircuitEngine {
                     retryAttempt = attempt
                 )
 
-                runCatching { socket?.close() }
                 simAddress = InetAddress.getByName(simIpString)
-                socket = DatagramSocket().apply { soTimeout = 250 }
+                openedSocket = DatagramSocket().apply { soTimeout = 250 }
+                if (!running.get() || circuitGeneration.get() != gen) {
+                    runCatching { openedSocket.close() }
+                    return
+                }
+                socket = openedSocket
                 consecutiveSendErrors.set(0)
 
                 sendHandshakeSequence()
-                startHeartbeatLoop()
-                receiveLoop()
+                startHeartbeatLoop(gen)
+                receiveLoop(gen, openedSocket)
 
-                // If receiveLoop exited cleanly while stopped, exit without retrying
-                if (!running.get()) return
+                // If receiveLoop exited cleanly while stopped or superseded, exit without retrying
+                if (!running.get() || circuitGeneration.get() != gen) return
             } catch (e: CancellationException) {
+                runCatching { openedSocket?.close() }
                 throw e
             } catch (e: Exception) {
-                if (!running.get()) return
+                runCatching { openedSocket?.close() }
+                if (!running.get() || circuitGeneration.get() != gen) return
                 val classified = NetworkResilience.classifyException(
                     ProtocolLayer.LLUDP_CIRCUIT,
                     "$simIpString:$simPort",
                     e
                 )
                 heartbeatJob?.cancel()
-                runCatching { socket?.close() }
-                socket = null
+                if (socket === openedSocket) {
+                    socket = null
+                }
 
                 if (attempt < MAX_CIRCUIT_RETRIES && classified.category.isRetryable) {
                     val delayMs = retryPolicy.delayForAttempt(attempt)
@@ -351,14 +500,14 @@ class LludpCircuitEngine {
         sendDirect(LludpPackets.MSG_AGENT_THROTTLE, throttleBody, reliable = true)
     }
 
-    private fun startHeartbeatLoop() {
+    private fun startHeartbeatLoop(gen: Int) {
         heartbeatJob?.cancel()
         heartbeatJob = scope.launch {
             var tick = 0
             val startedMs = System.currentTimeMillis()
             var handshakeRetryCount = 0
 
-            while (isActive && running.get()) {
+            while (isActive && running.get() && circuitGeneration.get() == gen) {
                 // 20Hz AgentUpdate (every 50ms) when moving, or 4Hz idle heartbeat
                 val activeMove = controlFlags != 0
                 if (activeMove || tick % 5 == 0) {
@@ -437,13 +586,13 @@ class LludpCircuitEngine {
         }
     }
 
-    private fun receiveLoop() {
+    private fun receiveLoop(gen: Int, sock: DatagramSocket) {
         val buffer = ByteArray(4096)
         val datagram = DatagramPacket(buffer, buffer.size)
-        while (running.get()) {
-            val sock = socket ?: break
+        while (running.get() && circuitGeneration.get() == gen) {
             try {
                 sock.receive(datagram)
+                if (!running.get() || circuitGeneration.get() != gen) break
                 val rxCount = packetsRx.incrementAndGet()
                 lastRxTimestampMs.set(System.currentTimeMillis())
                 if (rxCount == 1L) {
@@ -462,7 +611,9 @@ class LludpCircuitEngine {
                     for (ack in decoded.acks) {
                         unackedReliable.remove(ack)
                     }
-                    handleDecodedPacket(decoded)
+                    val sourceIp = datagram.address?.hostAddress.orEmpty()
+                    val sourcePort = datagram.port
+                    handleDecodedPacket(decoded, sourceIp, sourcePort)
                 } catch (_: Exception) {
                     // Safely ignore single malformed packet without dropping simulator circuit
                 }
@@ -471,13 +622,17 @@ class LludpCircuitEngine {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (running.get()) throw e
+                if (running.get() && circuitGeneration.get() == gen) throw e
                 break
             }
         }
     }
 
-    private fun handleDecodedPacket(pkt: LludpPackets.DecodedPacket) {
+    private fun handleDecodedPacket(
+        pkt: LludpPackets.DecodedPacket,
+        sourceIp: String = simIpString,
+        sourcePort: Int = simPort
+    ) {
         val buf = pkt.payload
         when (pkt.messageId) {
             LludpPackets.MSG_START_PING_CHECK -> {
@@ -533,6 +688,12 @@ class LludpCircuitEngine {
                         LludpPackets.MSG_AVATAR_PROPERTIES_REQUEST,
                         LludpPackets.buildAvatarPropertiesRequest(agentId, sessionId, agentId),
                         reliable = true
+                    )
+                    send(
+                        LludpPackets.MSG_MONEY_BALANCE_REQUEST,
+                        LludpPackets.buildMoneyBalanceRequest(agentId, sessionId, UUID.randomUUID()),
+                        reliable = true,
+                        zeroCode = LludpPackets.isMessageZeroCoded(LludpPackets.MSG_MONEY_BALANCE_REQUEST)
                     )
                     handshakeCompleted.set(true)
                     emitHealth(
@@ -594,6 +755,8 @@ class LludpCircuitEngine {
             LludpPackets.MSG_OBJECT_UPDATE -> parseObjectUpdate(buf)
             LludpPackets.MSG_OBJECT_UPDATE_COMPRESSED -> parseObjectUpdateCompressed(buf)
             LludpPackets.MSG_IMPROVED_TERSE_OBJECT_UPDATE -> parseImprovedTerseObjectUpdate(buf)
+            LludpPackets.MSG_AVATAR_ANIMATION -> parseAvatarAnimation(buf)
+            LludpPackets.MSG_OBJECT_ANIMATION -> parseObjectAnimation(buf)
             LludpPackets.MSG_AVATAR_APPEARANCE -> parseAvatarAppearance(buf)
             LludpPackets.MSG_AVATAR_PROPERTIES_REPLY -> parseAvatarPropertiesReply(buf)
             LludpPackets.MSG_AGENT_WEARABLES_UPDATE -> parseAgentWearablesUpdate(buf)
@@ -638,6 +801,46 @@ class LludpCircuitEngine {
                     }
                 }
             }
+            LludpPackets.MSG_TELEPORT_START -> {
+                val flags = if (buf.remaining() >= 4) buf.int else 0
+                _events.tryEmit(SimEvent.TeleportProgressReceived(flags, "Starting teleport..."))
+            }
+            LludpPackets.MSG_TELEPORT_PROGRESS -> {
+                val parsed = LludpPackets.parseTeleportProgress(buf)
+                if (parsed != null) {
+                    _events.tryEmit(
+                        SimEvent.TeleportProgressReceived(
+                            flags = parsed.teleportFlags,
+                            message = parsed.message.ifBlank { "Teleporting..." }
+                        )
+                    )
+                }
+            }
+            LludpPackets.MSG_TELEPORT_FAILED -> {
+                val parsed = LludpPackets.parseTeleportFailed(buf)
+                if (parsed != null) {
+                    _events.tryEmit(
+                        SimEvent.TeleportFailedReceived(
+                            reason = parsed.reason,
+                            alertMessages = parsed.alertMessages
+                        )
+                    )
+                }
+            }
+            LludpPackets.MSG_TELEPORT_LOCAL -> {
+                val parsed = LludpPackets.parseTeleportLocal(buf)
+                if (parsed != null) {
+                    avatarPos = parsed.position
+                    _events.tryEmit(
+                        SimEvent.TeleportLocalReceived(
+                            locationId = parsed.locationId,
+                            position = parsed.position,
+                            lookAt = parsed.lookAt,
+                            flags = parsed.teleportFlags
+                        )
+                    )
+                }
+            }
             LludpPackets.MSG_MAP_BLOCK_REPLY -> {
                 if (buf.remaining() >= 38) {
                     LludpPackets.readUuid(buf)
@@ -654,7 +857,11 @@ class LludpCircuitEngine {
                             if (buf.remaining() >= 1) buf.get()
                             val agents = if (buf.remaining() >= 1) buf.get().toInt() and 0xFF else 0
                             if (buf.remaining() >= 16) LludpPackets.readUuid(buf)
-                            if (name.isNotBlank()) {
+                            if (x == 0 && y == 0 || access == 255) {
+                                if (name.isNotBlank()) {
+                                    _events.tryEmit(SimEvent.MapSearchNotFound(name))
+                                }
+                            } else if (name.isNotBlank()) {
                                 _events.tryEmit(SimEvent.MapBlockReceived(x, y, name, access, agents))
                             }
                         }
@@ -680,6 +887,90 @@ class LludpCircuitEngine {
                         }
                     }
                 }
+            }
+            LludpPackets.MSG_SCRIPT_QUESTION -> {
+                val parsed = LludpPackets.parseScriptQuestion(buf)
+                if (parsed != null && parsed.questions != 0) {
+                    _events.tryEmit(
+                        SimEvent.ScriptQuestionReceived(
+                            taskId = parsed.taskId,
+                            itemId = parsed.itemId,
+                            objectName = parsed.objectName,
+                            objectOwner = parsed.objectOwner,
+                            questions = parsed.questions,
+                            permissions = parsed.permissions,
+                            hasDebitPermission = parsed.hasDebitPermission,
+                            experienceId = parsed.experienceId
+                        )
+                    )
+                }
+            }
+            LludpPackets.MSG_SCRIPT_DIALOG -> {
+                val parsed = LludpPackets.parseScriptDialog(buf)
+                if (parsed != null) {
+                    _events.tryEmit(
+                        SimEvent.ScriptDialogReceived(
+                            objectId = parsed.objectId,
+                            objectName = parsed.objectName,
+                            ownerName = parsed.ownerName,
+                            message = parsed.message,
+                            buttons = parsed.buttons,
+                            channel = parsed.chatChannel,
+                            isTextBox = parsed.isTextBox
+            LludpPackets.MSG_ENABLE_SIMULATOR -> {
+                val parsed = LludpPackets.parseEnableSimulator(buf)
+                    neighborSimulators[parsed.regionHandle] = LludpPackets.NeighborSimulatorEndpoint(
+                        regionHandle = parsed.regionHandle,
+                        simIp = parsed.simIp,
+                        simPort = parsed.simPort
+                        SimEvent.EnableSimulatorReceived(
+                        )
+                    )
+                }
+            }
+            LludpPackets.MSG_MONEY_BALANCE_REPLY -> {
+                val parsed = LludpPackets.parseMoneyBalanceReply(buf, hasRoutedTargetHeader = false)
+                if (parsed != null) {
+                    _events.tryEmit(
+                        SimEvent.MoneyBalanceReceived(
+                            moneyBalance = parsed.moneyBalance,
+                            transactionSuccess = parsed.transactionSuccess,
+                            description = parsed.description,
+                            amount = parsed.amount,
+                            transactionType = parsed.transactionType
+                        )
+                    )
+                }
+            }
+            LludpPackets.MSG_ROUTED_MONEY_BALANCE_REPLY -> {
+                val parsed = LludpPackets.parseMoneyBalanceReply(buf, hasRoutedTargetHeader = true)
+                if (parsed != null) {
+                    _events.tryEmit(
+                        SimEvent.MoneyBalanceReceived(
+                            moneyBalance = parsed.moneyBalance,
+                            transactionSuccess = parsed.transactionSuccess,
+                            description = parsed.description,
+                            amount = parsed.amount,
+                            transactionType = parsed.transactionType
+                        )
+                    )
+                }
+            LludpPackets.MSG_DISABLE_SIMULATOR -> {
+                val matched = neighborSimulators.entries.firstOrNull { (_, ep) ->
+                    ep.simIp == sourceIp && ep.simPort == sourcePort
+                } ?: if (sourceIp.isBlank() && neighborSimulators.size == 1) {
+                    neighborSimulators.entries.firstOrNull()
+                } else null
+
+                val removedHandle = matched?.key ?: 0L
+                val effectiveIp = matched?.value?.simIp ?: sourceIp.ifBlank { simIpString }
+                val effectivePort = matched?.value?.simPort ?: if (sourcePort > 0) sourcePort else simPort
+                if (removedHandle != 0L) {
+                    neighborSimulators.remove(removedHandle)
+                    SimEvent.DisableSimulatorReceived(
+                        simIp = effectiveIp,
+                        simPort = effectivePort,
+                        regionHandle = removedHandle
             }
             LludpPackets.MSG_LOGOUT_REPLY -> {
                 _events.tryEmit(SimEvent.LoggedOut)
@@ -827,17 +1118,26 @@ class LludpCircuitEngine {
                         position = pos,
                         rotation = rot,
                         scale = Vec3(sx, sy, sz),
-                        textureEntry = texEntry
+                        textureEntry = texEntry,
+                        parentId = parentId
                     )
                 )
             } else {
                 val attachmentPoint = SlBinaryParsers.decodeAttachmentPoint(state, parentId)
                 val shape = primShapeFromCurves(pCode, pathCurve, profileCurve)
+                val isAnimesh = extraParams.isAnimatedObject ||
+                    (updateFlags and SlBinaryParsers.OBJECT_FLAG_ANIM_SOURCE) != 0
                 val label = hoverText.takeIf { it.isNotBlank() }
                     ?: if (attachmentPoint in 31..38) "HUD Attachment #$localId"
                     else if (attachmentPoint in 1..56) "Attachment #$localId"
+                    else if (isAnimesh) "Animesh #$localId"
                     else if (extraParams.isMesh) "Mesh #$localId"
                     else "Object #$localId"
+                val defaultMat = if (extraParams.defaultRenderMaterialId != null) {
+                    texEntry.defaultMaterial.copy(renderMaterialId = extraParams.defaultRenderMaterialId)
+                } else {
+                    texEntry.defaultMaterial
+                }
                 _events.tryEmit(
                     SimEvent.ObjectUpdated(
                         SceneObject(
@@ -846,7 +1146,11 @@ class LludpCircuitEngine {
                             parentId = parentId,
                             ownerId = ownerId,
                             name = label,
-                            description = if (extraParams.isMesh) "Streamed SL Mesh" else "Streamed LLUDP Object (PCode=$pCode)",
+                            description = when {
+                                isAnimesh -> "Streamed SL Animesh"
+                                extraParams.isMesh -> "Streamed SL Mesh"
+                                else -> "Streamed LLUDP Object (PCode=$pCode)"
+                            },
                             pCode = pCode,
                             shape = shape,
                             position = pos,
@@ -858,9 +1162,14 @@ class LludpCircuitEngine {
                             defaultTextureId = texEntry.defaultTextureId,
                             faceTextures = texEntry.faceTextures,
                             faceColors = texEntry.faceColors,
+                            defaultMaterial = defaultMat,
+                            faceMaterials = texEntry.faceMaterials,
+                            renderMaterialIds = extraParams.renderMaterialIds,
+                            isFullbright = texEntry.isDefaultFullbright,
                             isScripted = (updateFlags and 0x00000004) != 0,
                             isPhysical = (updateFlags and 0x00000001) != 0,
                             isPhantom = (updateFlags and 0x00000020) != 0,
+                            isAnimesh = isAnimesh,
                             attachmentPoint = attachmentPoint
                         )
                     )
@@ -995,16 +1304,25 @@ class LludpCircuitEngine {
                             position = pos,
                             rotation = rot,
                             scale = Vec3(sx, sy, sz),
-                            textureEntry = texEntry
+                            textureEntry = texEntry,
+                            parentId = parentId
                         )
                     )
                 } else {
                     val attachmentPoint = SlBinaryParsers.decodeAttachmentPoint(state, parentId)
+                    val isAnimesh = extraParams.isAnimatedObject ||
+                        (updateFlags and SlBinaryParsers.OBJECT_FLAG_ANIM_SOURCE) != 0
                     val label = hoverText.takeIf { it.isNotBlank() }
                         ?: if (attachmentPoint in 31..38) "HUD Attachment #$localId"
                         else if (attachmentPoint in 1..56) "Attachment #$localId"
+                        else if (isAnimesh) "Animesh #$localId"
                         else if (extraParams.isMesh) "Mesh #$localId"
                         else "Prim #$localId"
+                    val defaultMat = if (extraParams.defaultRenderMaterialId != null) {
+                        texEntry.defaultMaterial.copy(renderMaterialId = extraParams.defaultRenderMaterialId)
+                    } else {
+                        texEntry.defaultMaterial
+                    }
                     _events.tryEmit(
                         SimEvent.ObjectUpdated(
                             SceneObject(
@@ -1013,7 +1331,11 @@ class LludpCircuitEngine {
                                 parentId = parentId,
                                 ownerId = ownerId,
                                 name = label,
-                                description = if (extraParams.isMesh) "Streamed SL Mesh" else "Compressed LLUDP Object (PCode=$pCode)",
+                                description = when {
+                                    isAnimesh -> "Streamed SL Animesh"
+                                    extraParams.isMesh -> "Streamed SL Mesh"
+                                    else -> "Compressed LLUDP Object (PCode=$pCode)"
+                                },
                                 pCode = pCode,
                                 shape = primShapeFromCurves(pCode, pathCurve, profileCurve),
                                 position = pos,
@@ -1025,9 +1347,14 @@ class LludpCircuitEngine {
                                 defaultTextureId = texEntry.defaultTextureId,
                                 faceTextures = texEntry.faceTextures,
                                 faceColors = texEntry.faceColors,
+                                defaultMaterial = defaultMat,
+                                faceMaterials = texEntry.faceMaterials,
+                                renderMaterialIds = extraParams.renderMaterialIds,
+                                isFullbright = texEntry.isDefaultFullbright,
                                 isScripted = (updateFlags and 0x00000004) != 0,
                                 isPhysical = (updateFlags and 0x00000001) != 0,
                                 isPhantom = (updateFlags and 0x00000020) != 0,
+                                isAnimesh = isAnimesh,
                                 attachmentPoint = attachmentPoint
                             )
                         )
@@ -1065,16 +1392,12 @@ class LludpCircuitEngine {
                 val rawPz = buf.float
                 buf.position(buf.position() + 12) // Velocity(6B) + Acceleration(6B)
                 parsedRot = readQuantizedQuat(buf)
-                parsedPos = if (isAvatar) {
-                    clampObjectPosition(rawPx, rawPy, rawPz, isChildOrAttachment = false)
-                } else {
-                    // Non-avatar terse updates can carry negative local offsets for attachments & child prims
-                    Vec3(
-                        if (rawPx.isFinite()) rawPx.coerceIn(-256f, 512f) else 0f,
-                        if (rawPy.isFinite()) rawPy.coerceIn(-256f, 512f) else 0f,
-                        if (rawPz.isFinite()) rawPz.coerceIn(-256f, 4096f) else 0f
-                    )
-                }
+                // Both world prims/attachments and seated avatars (`parentId != 0`) can receive signed parent-relative offsets in ImprovedTerseObjectUpdate
+                parsedPos = Vec3(
+                    if (rawPx.isFinite()) rawPx.coerceIn(-256f, 512f) else 0f,
+                    if (rawPy.isFinite()) rawPy.coerceIn(-256f, 512f) else 0f,
+                    if (rawPz.isFinite()) rawPz.coerceIn(-256f, 4096f) else 0f
+                )
             }
             buf.position(endPos)
             // Optional TextureEntry (2-byte length) — carries updated textures or avatar baked textures
@@ -1103,6 +1426,27 @@ class LludpCircuitEngine {
                 )
             }
         }
+    }
+
+    private fun parseAvatarAnimation(buf: ByteBuffer) {
+        val parsed = LludpPackets.parseAvatarAnimation(buf) ?: return
+        _events.tryEmit(
+            SimEvent.AvatarAnimationsUpdated(
+                agentId = parsed.agentId,
+                animations = parsed.animations,
+                sourceObjectIds = parsed.sourceObjectIds
+            )
+        )
+    }
+
+    private fun parseObjectAnimation(buf: ByteBuffer) {
+        val parsed = LludpPackets.parseObjectAnimation(buf) ?: return
+        _events.tryEmit(
+            SimEvent.ObjectAnimationsUpdated(
+                objectId = parsed.objectId,
+                animations = parsed.animations
+            )
+        )
     }
 
     private fun parseAvatarAppearance(buf: ByteBuffer) {
@@ -1139,16 +1483,21 @@ class LludpCircuitEngine {
         buf.int // SerialNum
         val count = buf.get().toInt() and 0xFF
         val wearables = mutableListOf<Pair<Int, UUID>>()
+        val wearableItems = mutableListOf<Triple<Int, UUID, UUID>>()
+        val zeroUuid = UUID(0L, 0L)
         repeat(count) {
             if (buf.remaining() < 33) return@repeat
-            LludpPackets.readUuid(buf) // ItemID
+            val itemId = LludpPackets.readUuid(buf)
             val assetId = LludpPackets.readUuid(buf)
             val wearableType = buf.get().toInt() and 0xFF
-            if (assetId != UUID(0L, 0L)) {
+            if (assetId != zeroUuid) {
                 wearables.add(wearableType to assetId)
             }
+            if (itemId != zeroUuid || assetId != zeroUuid) {
+                wearableItems.add(Triple(wearableType, itemId, assetId))
+            }
         }
-        _events.tryEmit(SimEvent.AgentWearablesReceived(avatarId, wearables.size, wearables))
+        _events.tryEmit(SimEvent.AgentWearablesReceived(avatarId, wearables.size, wearables, wearableItems))
     }
 
     private fun parseUuidNameReply(buf: ByteBuffer) {
@@ -1215,8 +1564,12 @@ class LludpCircuitEngine {
     /**
      * Exposes binary packet decoding for deterministic JVM unit testing without a live UDP socket.
      */
-    internal fun decodeAndDispatchForTesting(pkt: LludpPackets.DecodedPacket) {
-        handleDecodedPacket(pkt)
+    internal fun decodeAndDispatchForTesting(
+        pkt: LludpPackets.DecodedPacket,
+        sourceIp: String = simIpString,
+        sourcePort: Int = simPort
+    ) {
+        handleDecodedPacket(pkt, sourceIp, sourcePort)
     }
 
     private fun readNullTerminatedUtf8(buf: ByteBuffer, limitEnd: Int): String {
@@ -1298,6 +1651,12 @@ class LludpCircuitEngine {
         val body = LludpPackets.buildChatFromViewer(agentId, sessionId, message, chatType, channel)
         // ChatFromViewer (Low 80) is Zerocoded in message_template.msg
         send(LludpPackets.MSG_CHAT_FROM_VIEWER, body, reliable = true, zeroCode = true)
+        send(
+            LludpPackets.MSG_CHAT_FROM_VIEWER,
+            body,
+            reliable = true,
+            zeroCode = LludpPackets.isMessageZeroCoded(LludpPackets.MSG_CHAT_FROM_VIEWER)
+        )
     }
 
     fun sendInstantMessage(
@@ -1527,13 +1886,39 @@ class LludpCircuitEngine {
         send(LludpPackets.MSG_AGENT_REQUEST_SIT, LludpPackets.buildAgentRequestSit(agentId, sessionId, targetUuid), reliable = true)
     }
 
-    fun sendTeleportLocation(regionHandle: Long, pos: Vec3) {
+    fun sendTeleportLocation(regionHandle: Long, pos: Vec3, lookAt: Vec3 = Vec3(1f, 0f, 0f)) {
         if (!running.get()) return
         send(
             LludpPackets.MSG_TELEPORT_LOCATION_REQUEST,
-            LludpPackets.buildTeleportLocationRequest(agentId, sessionId, regionHandle, pos),
+            LludpPackets.buildTeleportLocationRequest(agentId, sessionId, regionHandle, pos, lookAt),
             reliable = true
         )
+    }
+
+    fun sendTeleportHome() {
+        if (!running.get()) return
+        send(
+            LludpPackets.MSG_TELEPORT_HOME_REQUEST,
+            LludpPackets.buildTeleportHomeRequest(agentId, sessionId),
+            reliable = true,
+            zeroCode = true
+        )
+    }
+
+    fun sendTeleportLandmark(landmarkId: UUID) {
+        if (!running.get()) return
+        send(
+            LludpPackets.MSG_TELEPORT_LANDMARK_REQUEST,
+            LludpPackets.buildTeleportLandmarkRequest(agentId, sessionId, landmarkId),
+            reliable = true,
+            zeroCode = true
+        )
+    }
+
+    fun requestMapName(name: String, flags: Int = 0) {
+        if (!running.get() || name.isBlank()) return
+        val body = LludpPackets.buildMapNameRequest(agentId, sessionId, name, flags = flags)
+        send(LludpPackets.MSG_MAP_NAME_REQUEST, body, reliable = true)
     }
 
     fun requestMapBlocks(centerX: Int, centerY: Int) {
@@ -1542,9 +1927,15 @@ class LludpCircuitEngine {
         send(LludpPackets.MSG_MAP_BLOCK_REQUEST, body, reliable = true)
     }
 
-    fun attachInventoryItem(itemId: UUID, attachmentPoint: Int, name: String) {
+    fun sendAgentIsNowWearing(wearables: List<Pair<UUID, Int>>) {
         if (!running.get()) return
-        val body = LludpPackets.buildRezSingleAttachment(agentId, sessionId, itemId, agentId, attachmentPoint, name)
+        val body = LludpPackets.buildAgentIsNowWearing(agentId, sessionId, wearables)
+        send(LludpPackets.MSG_AGENT_IS_NOW_WEARING, body, reliable = true)
+    }
+
+    fun attachInventoryItem(itemId: UUID, attachmentPoint: Int, name: String, append: Boolean = false) {
+        if (!running.get()) return
+        val body = LludpPackets.buildRezSingleAttachment(agentId, sessionId, itemId, agentId, attachmentPoint, name, append = append)
         send(LludpPackets.MSG_REZ_SINGLE_ATTACHMENT, body, reliable = true)
     }
 
@@ -1552,6 +1943,65 @@ class LludpCircuitEngine {
         if (!running.get()) return
         val body = LludpPackets.buildDetachAttachment(agentId, sessionId, itemId)
         send(LludpPackets.MSG_DETACH_ATTACHMENT, body, reliable = true)
+    }
+
+    fun sendScriptAnswerYes(taskId: UUID, itemId: UUID, questions: Int) {
+        if (!running.get()) return
+        val body = LludpPackets.buildScriptAnswerYes(agentId, sessionId, taskId, itemId, questions)
+        send(
+            LludpPackets.MSG_SCRIPT_ANSWER_YES,
+            body,
+            reliable = true,
+            zeroCode = LludpPackets.isMessageZeroCoded(LludpPackets.MSG_SCRIPT_ANSWER_YES)
+        )
+    }
+
+    fun requestMoneyBalance() {
+        if (!running.get()) return
+        val body = LludpPackets.buildMoneyBalanceRequest(agentId, sessionId, UUID.randomUUID())
+        send(
+            LludpPackets.MSG_MONEY_BALANCE_REQUEST,
+            body,
+            reliable = true,
+            zeroCode = LludpPackets.isMessageZeroCoded(LludpPackets.MSG_MONEY_BALANCE_REQUEST)
+        )
+    }
+
+    fun sendMoneyTransfer(
+        destId: UUID,
+        amount: Int,
+        transactionType: Int,
+        description: String = "",
+        flags: Int = 0,
+        aggregatePermNextOwner: Int = 0,
+        aggregatePermInventory: Int = 0
+    ) {
+        if (!running.get()) return
+        if (amount <= 0) return
+        val body = LludpPackets.buildMoneyTransferRequest(
+            agentId = agentId,
+            sessionId = sessionId,
+            sourceId = agentId,
+            destId = destId,
+            amount = amount,
+            transactionType = transactionType,
+            flags = flags,
+            aggregatePermNextOwner = aggregatePermNextOwner,
+            aggregatePermInventory = aggregatePermInventory,
+            description = description
+        )
+        send(
+            LludpPackets.MSG_MONEY_TRANSFER_REQUEST,
+            body,
+            reliable = true,
+            zeroCode = LludpPackets.isMessageZeroCoded(LludpPackets.MSG_MONEY_TRANSFER_REQUEST)
+        )
+    }
+
+    internal fun decodeAndDispatchForTesting(rawBytes: ByteArray, length: Int = rawBytes.size): Boolean {
+        val decoded = LludpPackets.decodePacket(rawBytes, length) ?: return false
+        handleDecodedPacket(decoded)
+        return true
     }
 
     private fun flushPendingAcks() {
@@ -1629,20 +2079,77 @@ class LludpCircuitEngine {
         )
     }
 
+    internal fun handleDecodedPacketForTesting(pkt: LludpPackets.DecodedPacket) {
+        handleDecodedPacket(pkt)
+    }
+
     fun disconnect(sendLogout: Boolean = true) {
-        if (sendLogout && running.get()) {
-            val body = LludpPackets.buildLogoutRequest(agentId, sessionId)
-            val framed = LludpPackets.framePacket(seqCounter.getAndIncrement(), true, LludpPackets.MSG_LOGOUT_REQUEST, body)
-            scope.launch { transmitRaw(framed) }
-        }
-        running.set(false)
+        val wasRunning = running.getAndSet(false)
+        circuitGeneration.incrementAndGet()
         handshakeCompleted.set(false)
         heartbeatJob?.cancel()
         circuitJob?.cancel()
-        runCatching { socket?.close() }
+
+        val departingSocket = socket
+        val departingAddr = simAddress
+        val departingPort = simPort
         socket = null
+
         unackedReliable.clear()
         pendingAcks.clear()
+        neighborSimulators.clear()
+
+        if (sendLogout && wasRunning && departingSocket != null && departingAddr != null) {
+            val logoutBody = LludpPackets.buildLogoutRequest(agentId, sessionId)
+            val logoutFramed = LludpPackets.framePacket(
+                sequenceNumber = seqCounter.getAndIncrement(),
+                reliable = true,
+                messageId = LludpPackets.MSG_LOGOUT_REQUEST,
+                body = logoutBody,
+                useZeroCoding = false
+            )
+            val closeFramed = LludpPackets.framePacket(
+                sequenceNumber = seqCounter.getAndIncrement(),
+                reliable = false,
+                messageId = LludpPackets.MSG_CLOSE_CIRCUIT,
+                body = LludpPackets.buildCloseCircuit(),
+                useZeroCoding = false
+            )
+            val packetsToSend = listOf(logoutFramed, closeFramed)
+            var sentCount = 0
+            var needsAsyncFallback = false
+            try {
+                for (pktBytes in packetsToSend) {
+                    departingSocket.send(DatagramPacket(pktBytes, pktBytes.size, departingAddr, departingPort))
+                    packetsTx.incrementAndGet()
+                    sentCount++
+                }
+            } catch (t: Throwable) {
+                if (t.javaClass.simpleName == "NetworkOnMainThreadException") {
+                    needsAsyncFallback = true
+                }
+            }
+            if (needsAsyncFallback) {
+                val remaining = packetsToSend.drop(sentCount)
+                scope.launch {
+                    try {
+                        for (pktBytes in remaining) {
+                            runCatching {
+                                departingSocket.send(DatagramPacket(pktBytes, pktBytes.size, departingAddr, departingPort))
+                                packetsTx.incrementAndGet()
+                            }
+                        }
+                    } finally {
+                        runCatching { departingSocket.close() }
+                    }
+                }
+            } else {
+                runCatching { departingSocket.close() }
+            }
+        } else {
+            runCatching { departingSocket?.close() }
+        }
+
         emitHealth(LayerHealthStatus.IDLE, "Circuit closed")
     }
 }
