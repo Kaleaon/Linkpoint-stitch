@@ -12,6 +12,7 @@ import com.example.linkpoint.protocol.ConnectionHealthSnapshot
 import com.example.linkpoint.protocol.LludpPackets.NeighborSimulatorEndpoint
 import com.example.linkpoint.protocol.NetworkDiagnosticReport
 import com.example.linkpoint.protocol.NetworkErrorCategory
+import com.example.linkpoint.protocol.ScriptAndEconomyProtocol
 import com.example.linkpoint.protocol.SimulatorFeatures
 import com.example.linkpoint.protocol.SlAssetType
 import com.example.linkpoint.protocol.SlFolderType
@@ -157,7 +158,22 @@ data class ScriptDialogPrompt(
     val objectName: String,
     val message: String,
     val buttons: List<String>,
-    val channel: Int
+    val channel: Int,
+    val isTextBox: Boolean = false,
+    val objectId: UUID? = null,
+    val ownerName: String = ""
+)
+
+data class ScriptPermissionPrompt(
+    val taskId: UUID,
+    val itemId: UUID,
+    val objectName: String,
+    val ownerName: String,
+    val questions: Int,
+    val experienceId: UUID = UUID(0L, 0L),
+    val permissions: List<ScriptAndEconomyProtocol.LslPermissionInfo> =
+        ScriptAndEconomyProtocol.decodePermissionFlags(questions),
+    val hasDebitPermission: Boolean = ScriptAndEconomyProtocol.hasDebitPermission(questions)
 )
 
 /**
@@ -208,6 +224,7 @@ data class ViewerState(
     val activeNotecard: NotecardViewerState? = null,
     val activeTexturePreview: TexturePreviewState? = null,
     val mapRegions: List<MapRegionTile> = emptyList(),
+    val lindenBalance: Int? = null,
     val simulatorFeatures: SimulatorFeatures? = null,
     val neighborSimulators: Map<Long, NeighborSimulatorEndpoint> = emptyMap(),
     val isTeleporting: Boolean = false,
@@ -218,6 +235,7 @@ data class ViewerState(
     val mapTargetZ: Int = 25,
     val mapTargetRevision: Int = 0,
     val scriptDialog: ScriptDialogPrompt? = null,
+    val scriptQuestion: ScriptPermissionPrompt? = null,
     val toastMessage: String? = null
 )
 
