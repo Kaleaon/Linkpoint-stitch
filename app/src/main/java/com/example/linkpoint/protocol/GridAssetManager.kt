@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.util.UUID
@@ -101,6 +102,7 @@ sealed class AssetStreamEvent {
     data class TextureReady(val textureId: UUID, val bitmap: Bitmap) : AssetStreamEvent()
     data class AnimationReady(val animId: UUID, val animData: LindenAnimData) : AssetStreamEvent()
     data class GltfMaterialReady(val materialId: UUID, val material: PbrMaterialChannelTransforms) : AssetStreamEvent()
+    data class NotecardReady(val assetId: UUID, val text: String) : AssetStreamEvent()
     data class DisplayNamesResolved(val names: Map<UUID, String>) : AssetStreamEvent()
     data class StatsUpdated(val stats: AssetStreamStats) : AssetStreamEvent()
 }
@@ -128,6 +130,7 @@ class GridAssetManager(
     private val avatarMeshSemaphore = Semaphore(6)
     private val textureSemaphore = Semaphore(8)
     private val avatarTextureSemaphore = Semaphore(6)
+    private val notecardSemaphore = Semaphore(4)
 
     // Memory-bounded LRU caches sized for dense Second Life / OpenSim regions
     private val meshCache = LruCache<UUID, DecodedMeshAsset>(240)
@@ -135,6 +138,9 @@ class GridAssetManager(
     private val gltfMaterialCache = LruCache<UUID, PbrMaterialChannelTransforms>(160)
     private val textureCache = object : LruCache<UUID, Bitmap>(32 * 1024) { // 32 MB KB budget
         override fun sizeOf(key: UUID, value: Bitmap): Int = (value.byteCount / 1024).coerceAtLeast(1)
+    }
+    private val notecardCache = object : LinkedHashMap<UUID, String>(128, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<UUID, String>?): Boolean = size > 128
     }
 
     private val inFlightMeshes = ConcurrentHashMap.newKeySet<UUID>()
@@ -149,6 +155,7 @@ class GridAssetManager(
     private val inFlightMaterials = ConcurrentHashMap.newKeySet<UUID>()
     private val failedMaterials = ConcurrentHashMap.newKeySet<UUID>()
     private val pendingPreCapMaterials = ConcurrentHashMap.newKeySet<UUID>()
+    private val failedNotecards = ConcurrentHashMap.newKeySet<UUID>()
     private val pendingPreCapMeshes = ConcurrentHashMap<UUID, Boolean>()
     private val pendingPreCapTextures = ConcurrentHashMap<UUID, Boolean>()
     private val pendingPreCapNames = ConcurrentHashMap.newKeySet<UUID>()
@@ -217,7 +224,21 @@ class GridAssetManager(
         _events.tryEmit(AssetStreamEvent.AnimationReady(animId, animData))
     }
     fun snapshotAnimations(): Map<UUID, LindenAnimData> = synchronized(animCache) { animCache.snapshot() }
+    fun getCachedNotecard(assetId: UUID): String? = synchronized(notecardCache) { notecardCache.get(assetId) }
     fun getResolvedName(agentId: UUID): String? = resolvedNames[agentId]
+
+    fun putCachedTexture(textureId: UUID, bitmap: Bitmap) {
+        if (textureId == ZERO_UUID) return
+        synchronized(textureCache) { textureCache.put(textureId, bitmap) }
+        _events.tryEmit(AssetStreamEvent.TextureReady(textureId, bitmap))
+    }
+
+    fun putCachedNotecard(assetId: UUID, text: String) {
+        if (assetId == ZERO_UUID) return
+        val parsed = LindenNotecardParser.parse(text)
+        synchronized(notecardCache) { notecardCache.put(assetId, parsed) }
+        _events.tryEmit(AssetStreamEvent.NotecardReady(assetId, parsed))
+    }
 
     fun snapshotMeshes(): Map<UUID, DecodedMeshAsset> = synchronized(meshCache) { meshCache.snapshot() }
     fun snapshotTextures(): Map<UUID, Bitmap> = synchronized(textureCache) { textureCache.snapshot() }
@@ -494,6 +515,25 @@ class GridAssetManager(
                 return true
             }
             else -> return false
+        failedNotecards.remove(assetId)
+     * Streams a Second Life / OpenSimulator Notecard asset via HTTP `ViewerAsset`
+     * (`?notecard_id=<asset_uuid>`) and extracts its body using [LindenNotecardParser].
+    suspend fun fetchNotecard(assetId: UUID): String? = withContext(Dispatchers.IO) {
+        if (assetId == ZERO_UUID) return@withContext null
+        getCachedNotecard(assetId)?.let { return@withContext it }
+        if (failedNotecards.contains(assetId)) return@withContext null
+        val urls = buildNotecardUrls(assetId)
+        if (urls.isEmpty()) return@withContext null
+        notecardSemaphore.withPermit {
+            getCachedNotecard(assetId)?.let { return@withPermit it }
+                if (outcome.bytes != null) {
+                    val parsed = LindenNotecardParser.parse(outcome.bytes)
+                    synchronized(notecardCache) { notecardCache.put(assetId, parsed) }
+                    _events.tryEmit(AssetStreamEvent.NotecardReady(assetId, parsed))
+                    return@withPermit parsed
+            if (allPermanent) {
+                failedNotecards.add(assetId)
+            null
         }
     }
 
@@ -590,6 +630,10 @@ class GridAssetManager(
         val capBase = viewerAssetCap ?: return emptyList()
         val sep = if (capBase.contains("?")) "&" else "?"
         return listOf("$capBase${sep}material_id=$validId")
+    internal fun buildNotecardUrls(assetId: UUID): List<String> {
+        val base = viewerAssetCap ?: return emptyList()
+        val sep = if (base.contains("?")) "&" else "?"
+        return listOf("$base${sep}notecard_id=$assetId")
     }
 
     private fun downloadBytesWithStatus(url: String): DownloadOutcome {
@@ -691,6 +735,7 @@ class GridAssetManager(
         failedAnims.clear()
         inFlightMaterials.clear()
         failedMaterials.clear()
+        failedNotecards.clear()
         pendingPreCapMeshes.clear()
         pendingPreCapTextures.clear()
         pendingPreCapAnims.clear()
@@ -704,6 +749,7 @@ class GridAssetManager(
         synchronized(animCache) { animCache.evictAll() }
         synchronized(gltfMaterialCache) { gltfMaterialCache.evictAll() }
         synchronized(textureCache) { textureCache.evictAll() }
+        synchronized(notecardCache) { notecardCache.clear() }
         emitStats(force = true)
     }
 

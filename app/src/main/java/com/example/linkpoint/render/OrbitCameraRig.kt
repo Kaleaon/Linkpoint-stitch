@@ -100,9 +100,11 @@ class OrbitCameraRig(
 
     fun applyZoomScale(scaleFactor: Float, nowMs: Long = System.currentTimeMillis()) {
         if (!scaleFactor.isFinite() || scaleFactor <= 0f) return
+        val safeScale = scaleFactor.coerceAtLeast(1e-5f)
+        if (!scaleFactor.isFinite() || scaleFactor <= 1e-6f) return
         synchronized(lock) {
             lastManualOrbitMs = nowMs
-            targetDistance = (targetDistance / scaleFactor).coerceIn(MIN_DISTANCE, MAX_DISTANCE)
+            targetDistance = (targetDistance / safeScale).coerceIn(MIN_DISTANCE, MAX_DISTANCE)
         }
     }
 
