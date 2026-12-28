@@ -5,21 +5,26 @@ import android.opengl.GLES30
 import android.opengl.GLSurfaceView
 import android.opengl.GLUtils
 import android.opengl.Matrix
+import com.example.linkpoint.protocol.AvatarTextureIndex
 import com.example.linkpoint.protocol.DecodedMeshAsset
 import com.example.linkpoint.protocol.DecodedSubmesh
 import com.example.linkpoint.protocol.SlBinaryParsers
+import com.example.linkpoint.scene.AvatarAnimState
 import com.example.linkpoint.scene.AvatarEntity
 import com.example.linkpoint.scene.AvatarHudSlotState
 import com.example.linkpoint.scene.AvatarSkeletonHierarchy
 import com.example.linkpoint.scene.CameraMode
 import com.example.linkpoint.scene.ColorRgba
 import com.example.linkpoint.scene.EnvironmentPreset
+import com.example.linkpoint.scene.FaceMaterialParams
 import com.example.linkpoint.scene.HudAttachmentPoint
 import com.example.linkpoint.scene.HudHitResult
 import com.example.linkpoint.scene.HudSafeRect
+import com.example.linkpoint.scene.MaterialAlphaMode
 import com.example.linkpoint.scene.PrimShape
 import com.example.linkpoint.scene.ProjectedNametag
 import com.example.linkpoint.scene.Quat
+import com.example.linkpoint.scene.RegionEnvironmentSettings
 import com.example.linkpoint.scene.SceneObject
 import com.example.linkpoint.scene.TerrainGrid
 import com.example.linkpoint.scene.Vec3
@@ -32,6 +37,7 @@ import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -45,7 +51,8 @@ data class RenderSceneSnapshot(
     val avatars: List<AvatarEntity> = emptyList(),
     val selectedLocalId: Int? = null,
     val selectedAvatarId: UUID? = null,
-    val environment: EnvironmentPreset = EnvironmentPreset.TWILIGHT,
+    val environment: EnvironmentPreset = EnvironmentPreset.AUTO_REGION_EEP,
+    val regionEnvironment: RegionEnvironmentSettings? = null,
     val cameraMode: CameraMode = CameraMode.FOLLOW,
     val drawDistance: Float = 128f,
     val hudSafeRect: HudSafeRect = HudSafeRect(),
@@ -53,7 +60,15 @@ data class RenderSceneSnapshot(
     val hudGlobalScale: Float = 1.0f,
     val hudTouchFlashLocalId: Int? = null,
     val hudTouchFlashUntilMs: Long = 0L
-)
+) {
+    fun effectiveEnvironment(): RegionEnvironmentSettings {
+        return if (environment == EnvironmentPreset.AUTO_REGION_EEP && regionEnvironment != null) {
+            regionEnvironment
+        } else {
+            environment.toRegionEnvironmentSettings()
+        }
+    }
+}
 
 /**
  * High-Performance Native OpenGL ES 3.0 Dual-Pass Renderer for Linkpoint:
@@ -120,6 +135,7 @@ class LinkpointGlRenderer(
     private var terrainProgram = 0
     private var primProgram = 0
     private var waterProgram = 0
+    private var particleProgram = 0
     private var hudProgram = 0
 
     // Cached GL uniform & attribute locations (resolved once in onSurfaceCreated)
@@ -128,8 +144,11 @@ class LinkpointGlRenderer(
         val uZenith: Int,
         val uHorizon: Int,
         val uSunColor: Int,
+        val uSunDir: Int,
         val uTime: Int,
-        val uPitch: Int
+        val uPitch: Int,
+        val uCloudDensity: Int,
+        val uHazeDensity: Int
     )
 
     private data class TerrainLocs(
@@ -143,7 +162,8 @@ class LinkpointGlRenderer(
         val uSunColor: Int,
         val uFogColor: Int,
         val uEyePos: Int,
-        val uAmbient: Int
+        val uAmbient: Int,
+        val uHazeDensity: Int
     )
 
     private data class PrimLocs(
@@ -156,13 +176,47 @@ class LinkpointGlRenderer(
         val uSunDir: Int,
         val uSunColor: Int,
         val uFogColor: Int,
+        val uSkyZenith: Int,
         val uEyePos: Int,
         val uAmbient: Int,
+        val uHazeDensity: Int,
         val uColor: Int,
         val uFullbright: Int,
         val uSelectedPulse: Int,
+        val uMaterialParams: Int,
+        val uAlphaParams: Int,
+        val uEmissiveFactor: Int,
+        val uPbrExtraParams: Int,
+        val uTex: Int,
+        val uUseTex: Int,
+        val uBaseColorUvTr: Int,
+        val uBaseColorUvRot: Int,
+        val uNormalTex: Int,
+        val uUseNormalTex: Int,
+        val uNormalUvTr: Int,
+        val uNormalUvRot: Int,
+        val uMrTex: Int,
+        val uUseMrTex: Int,
+        val uMrUvTr: Int,
+        val uMrUvRot: Int,
+        val uOrmFactors: Int,
+        val uAlphaCutoff: Int,
+        val uEmissiveTex: Int,
+        val uUseEmissiveTex: Int,
+        val uEmissiveUvTr: Int,
+        val uEmissiveUvRot: Int
+    )
+
+    private data class ParticleLocs(
+        val aPos: Int,
+        val aUv: Int,
+        val aColor: Int,
+        val aGlow: Int,
+        val uVp: Int,
         val uTex: Int,
         val uUseTex: Int
+        val uMetallicRoughnessTex: Int,
+        val uUseMetallicRoughnessTex: Int,
     )
 
     private data class WaterLocs(
@@ -172,7 +226,12 @@ class LinkpointGlRenderer(
         val uTime: Int,
         val uWaterTint: Int,
         val uHorizon: Int,
-        val uEyePos: Int
+        val uZenith: Int,
+        val uSunDir: Int,
+        val uSunColor: Int,
+        val uEyePos: Int,
+        val uNormalScale: Int,
+        val uFresnelParams: Int
     )
 
     private data class HudLocs(
@@ -190,6 +249,7 @@ class LinkpointGlRenderer(
     private lateinit var terrainLocs: TerrainLocs
     private lateinit var primLocs: PrimLocs
     private lateinit var waterLocs: WaterLocs
+    private lateinit var particleLocs: ParticleLocs
     private lateinit var hudLocs: HudLocs
 
     private data class GpuMeshBuffer(
@@ -211,8 +271,26 @@ class LinkpointGlRenderer(
     private lateinit var waterMesh: GpuMeshBuffer
     private lateinit var hudQuadMesh: GpuMeshBuffer
     private var skyQuadVbo = 0
+    private var particleVbo = 0
+    private var particleQuadIbo = 0
+    private var flexiStreamingVbo = 0
+    private lateinit var unitBoxSourceVerts: FloatArray
+    private lateinit var flexiDeformedVerts: FloatArray
     private var terrainMesh: GpuMeshBuffer? = null
     private var uploadedTerrainVersion = -1
+
+    // Phase 9: Particle engine (up to MAX_PARTICLES = 4096), sculpt mesh cache, and flexi simulators
+    val particleEngine = ParticleSystemEngine()
+    private val particleVertexScratch = FloatArray(
+        ParticleSystemEngine.MAX_PARTICLES *
+            ParticleSystemEngine.VERTICES_PER_PARTICLE *
+            ParticleSystemEngine.FLOATS_PER_VERTEX
+    )
+    private val particleDirectBuf = ByteBuffer.allocateDirect(particleVertexScratch.size * 4)
+        .order(ByteOrder.nativeOrder())
+        .asFloatBuffer()
+    private val sculptGpuCache = LinkedHashMap<Pair<UUID, Int>, GpuMeshBuffer>(64, 0.75f, true)
+    private val flexiSimulators = HashMap<Int, FlexiblePathSimulator>()
 
     // Real streamed grid assets (thread-safe handoff -> GL thread GPU upload)
     private val retainedMeshes = ConcurrentHashMap<UUID, DecodedMeshAsset>()
@@ -248,6 +326,10 @@ class LinkpointGlRenderer(
 
     // Per-frame GL state caches to avoid redundant binds
     private var activeBoundTextureId = -1
+    private var activeBoundOrmTexId = -1
+    private var activeBoundNormalTexId = -1
+    private var activeBoundEmissiveTexId = -1
+    private var activeCullBackfaces = false
     private var activeBoundVboId = -1
     private var activeBoundIboId = -1
 
@@ -293,6 +375,7 @@ class LinkpointGlRenderer(
         retainedTextures.clear()
         pendingMeshUploads.clear()
         pendingTextureUploads.clear()
+        particleEngine.clear()
         clearGpuCachesRequested = true
     }
 
@@ -306,12 +389,25 @@ class LinkpointGlRenderer(
         terrainProgram = compileProgram(WORLD_VS, TERRAIN_FS)
         primProgram = compileProgram(WORLD_VS, PRIM_FS)
         waterProgram = compileProgram(WATER_VS, WATER_FS)
+        particleProgram = compileProgram(PARTICLE_VS, PARTICLE_FS)
         hudProgram = compileProgram(HUD_VS, HUD_FS)
+        skyProgram = compileProgram(RenderShaders.SKY_VS, RenderShaders.SKY_FS)
+        terrainProgram = compileProgram(RenderShaders.WORLD_VS, RenderShaders.TERRAIN_FS)
+        primProgram = compileProgram(RenderShaders.WORLD_VS, RenderShaders.PRIM_FS)
+        waterProgram = compileProgram(RenderShaders.WATER_VS, RenderShaders.WATER_FS)
+        hudProgram = compileProgram(RenderShaders.HUD_VS, RenderShaders.HUD_FS)
 
         cacheShaderLocations()
 
         // Upload all procedural geometry once into GPU VRAM VBOs
-        boxMesh = uploadMeshDataToGpu(PrimMeshGenerator.buildUnitBox())
+        val unitBoxData = PrimMeshGenerator.buildUnitBox()
+        unitBoxSourceVerts = FloatArray(unitBoxData.vertexBuffer.capacity()).also { arr ->
+            unitBoxData.vertexBuffer.position(0)
+            unitBoxData.vertexBuffer.get(arr)
+            unitBoxData.vertexBuffer.position(0)
+        }
+        flexiDeformedVerts = FloatArray(unitBoxSourceVerts.size)
+        boxMesh = uploadMeshDataToGpu(unitBoxData)
         cylinderMesh = uploadMeshDataToGpu(PrimMeshGenerator.buildUnitCylinder())
         sphereMesh = uploadMeshDataToGpu(PrimMeshGenerator.buildUnitSphere())
         torusMesh = uploadMeshDataToGpu(PrimMeshGenerator.buildUnitTorus())
@@ -334,10 +430,38 @@ class LinkpointGlRenderer(
         GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, skyVerts.size * 4, skyBuf, GLES30.GL_STATIC_DRAW)
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
 
+        // Allocate streaming VBO + static quad IBO for up to 4096 billboards + flexi prim streaming VBO
+        GLES30.glGenBuffers(2, glIdScratch, 0)
+        particleVbo = glIdScratch[0]
+        particleQuadIbo = glIdScratch[1]
+        val quadIndices = ShortArray(ParticleSystemEngine.MAX_PARTICLES * ParticleSystemEngine.INDICES_PER_PARTICLE)
+        for (q in 0 until ParticleSystemEngine.MAX_PARTICLES) {
+            val vb = q * 4
+            val ib = q * 6
+            quadIndices[ib] = vb.toShort()
+            quadIndices[ib + 1] = (vb + 1).toShort()
+            quadIndices[ib + 2] = (vb + 2).toShort()
+            quadIndices[ib + 3] = vb.toShort()
+            quadIndices[ib + 4] = (vb + 2).toShort()
+            quadIndices[ib + 5] = (vb + 3).toShort()
+        }
+        val quadIdxBuf = ByteBuffer.allocateDirect(quadIndices.size * 2)
+            .order(ByteOrder.nativeOrder())
+            .asShortBuffer()
+            .apply { put(quadIndices); position(0) }
+        GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, particleQuadIbo)
+        GLES30.glBufferData(GLES30.GL_ELEMENT_ARRAY_BUFFER, quadIndices.size * 2, quadIdxBuf, GLES30.GL_STATIC_DRAW)
+        GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, 0)
+
+        GLES30.glGenBuffers(1, glIdScratch, 0)
+        flexiStreamingVbo = glIdScratch[0]
+
         // EGL context was created/recreated: clear stale GL IDs and re-queue retained assets
         terrainMesh = null
         uploadedTerrainVersion = -1
         gpuMeshCache.clear()
+        sculptGpuCache.clear()
+        flexiSimulators.clear()
         gpuTextureCache.clear()
         pendingMeshUploads.clear()
         pendingTextureUploads.clear()
@@ -353,8 +477,11 @@ class LinkpointGlRenderer(
             uZenith = GLES30.glGetUniformLocation(skyProgram, "uZenith"),
             uHorizon = GLES30.glGetUniformLocation(skyProgram, "uHorizon"),
             uSunColor = GLES30.glGetUniformLocation(skyProgram, "uSunColor"),
+            uSunDir = GLES30.glGetUniformLocation(skyProgram, "uSunDir"),
             uTime = GLES30.glGetUniformLocation(skyProgram, "uTime"),
-            uPitch = GLES30.glGetUniformLocation(skyProgram, "uPitch")
+            uPitch = GLES30.glGetUniformLocation(skyProgram, "uPitch"),
+            uCloudDensity = GLES30.glGetUniformLocation(skyProgram, "uCloudDensity"),
+            uHazeDensity = GLES30.glGetUniformLocation(skyProgram, "uHazeDensity")
         )
         terrainLocs = TerrainLocs(
             aPos = GLES30.glGetAttribLocation(terrainProgram, "aPos"),
@@ -367,7 +494,8 @@ class LinkpointGlRenderer(
             uSunColor = GLES30.glGetUniformLocation(terrainProgram, "uSunColor"),
             uFogColor = GLES30.glGetUniformLocation(terrainProgram, "uFogColor"),
             uEyePos = GLES30.glGetUniformLocation(terrainProgram, "uEyePos"),
-            uAmbient = GLES30.glGetUniformLocation(terrainProgram, "uAmbient")
+            uAmbient = GLES30.glGetUniformLocation(terrainProgram, "uAmbient"),
+            uHazeDensity = GLES30.glGetUniformLocation(terrainProgram, "uHazeDensity")
         )
         primLocs = PrimLocs(
             aPos = GLES30.glGetAttribLocation(primProgram, "aPos"),
@@ -379,13 +507,46 @@ class LinkpointGlRenderer(
             uSunDir = GLES30.glGetUniformLocation(primProgram, "uSunDir"),
             uSunColor = GLES30.glGetUniformLocation(primProgram, "uSunColor"),
             uFogColor = GLES30.glGetUniformLocation(primProgram, "uFogColor"),
+            uSkyZenith = GLES30.glGetUniformLocation(primProgram, "uSkyZenith"),
             uEyePos = GLES30.glGetUniformLocation(primProgram, "uEyePos"),
             uAmbient = GLES30.glGetUniformLocation(primProgram, "uAmbient"),
+            uHazeDensity = GLES30.glGetUniformLocation(primProgram, "uHazeDensity"),
             uColor = GLES30.glGetUniformLocation(primProgram, "uColor"),
             uFullbright = GLES30.glGetUniformLocation(primProgram, "uFullbright"),
             uSelectedPulse = GLES30.glGetUniformLocation(primProgram, "uSelectedPulse"),
+            uMaterialParams = GLES30.glGetUniformLocation(primProgram, "uMaterialParams"),
+            uAlphaParams = GLES30.glGetUniformLocation(primProgram, "uAlphaParams"),
+            uEmissiveFactor = GLES30.glGetUniformLocation(primProgram, "uEmissiveFactor"),
+            uPbrExtraParams = GLES30.glGetUniformLocation(primProgram, "uPbrExtraParams"),
             uTex = GLES30.glGetUniformLocation(primProgram, "uTex"),
-            uUseTex = GLES30.glGetUniformLocation(primProgram, "uUseTex")
+            uUseTex = GLES30.glGetUniformLocation(primProgram, "uUseTex"),
+            uBaseColorUvTr = GLES30.glGetUniformLocation(primProgram, "uBaseColorUvTr"),
+            uBaseColorUvRot = GLES30.glGetUniformLocation(primProgram, "uBaseColorUvRot"),
+            uNormalTex = GLES30.glGetUniformLocation(primProgram, "uNormalTex"),
+            uUseNormalTex = GLES30.glGetUniformLocation(primProgram, "uUseNormalTex"),
+            uNormalUvTr = GLES30.glGetUniformLocation(primProgram, "uNormalUvTr"),
+            uNormalUvRot = GLES30.glGetUniformLocation(primProgram, "uNormalUvRot"),
+            uMrTex = GLES30.glGetUniformLocation(primProgram, "uMrTex"),
+            uUseMrTex = GLES30.glGetUniformLocation(primProgram, "uUseMrTex"),
+            uMrUvTr = GLES30.glGetUniformLocation(primProgram, "uMrUvTr"),
+            uMrUvRot = GLES30.glGetUniformLocation(primProgram, "uMrUvRot"),
+            uOrmFactors = GLES30.glGetUniformLocation(primProgram, "uOrmFactors"),
+            uAlphaCutoff = GLES30.glGetUniformLocation(primProgram, "uAlphaCutoff"),
+            uEmissiveTex = GLES30.glGetUniformLocation(primProgram, "uEmissiveTex"),
+            uUseEmissiveTex = GLES30.glGetUniformLocation(primProgram, "uUseEmissiveTex"),
+            uEmissiveUvTr = GLES30.glGetUniformLocation(primProgram, "uEmissiveUvTr"),
+            uEmissiveUvRot = GLES30.glGetUniformLocation(primProgram, "uEmissiveUvRot")
+        )
+        particleLocs = ParticleLocs(
+            aPos = GLES30.glGetAttribLocation(particleProgram, "aPos"),
+            aUv = GLES30.glGetAttribLocation(particleProgram, "aUv"),
+            aColor = GLES30.glGetAttribLocation(particleProgram, "aColor"),
+            aGlow = GLES30.glGetAttribLocation(particleProgram, "aGlow"),
+            uVp = GLES30.glGetUniformLocation(particleProgram, "uVp"),
+            uTex = GLES30.glGetUniformLocation(particleProgram, "uTex"),
+            uUseTex = GLES30.glGetUniformLocation(particleProgram, "uUseTex")
+            uMetallicRoughnessTex = GLES30.glGetUniformLocation(primProgram, "uMetallicRoughnessTex"),
+            uUseMetallicRoughnessTex = GLES30.glGetUniformLocation(primProgram, "uUseMetallicRoughnessTex"),
         )
         waterLocs = WaterLocs(
             aPos = GLES30.glGetAttribLocation(waterProgram, "aPos"),
@@ -394,7 +555,12 @@ class LinkpointGlRenderer(
             uTime = GLES30.glGetUniformLocation(waterProgram, "uTime"),
             uWaterTint = GLES30.glGetUniformLocation(waterProgram, "uWaterTint"),
             uHorizon = GLES30.glGetUniformLocation(waterProgram, "uHorizon"),
-            uEyePos = GLES30.glGetUniformLocation(waterProgram, "uEyePos")
+            uZenith = GLES30.glGetUniformLocation(waterProgram, "uZenith"),
+            uSunDir = GLES30.glGetUniformLocation(waterProgram, "uSunDir"),
+            uSunColor = GLES30.glGetUniformLocation(waterProgram, "uSunColor"),
+            uEyePos = GLES30.glGetUniformLocation(waterProgram, "uEyePos"),
+            uNormalScale = GLES30.glGetUniformLocation(waterProgram, "uNormalScale"),
+            uFresnelParams = GLES30.glGetUniformLocation(waterProgram, "uFresnelParams")
         )
         hudLocs = HudLocs(
             aPos = GLES30.glGetAttribLocation(hudProgram, "aPos"),
@@ -448,7 +614,7 @@ class LinkpointGlRenderer(
 
         var ibo = 0
         var idxCount = 0
-        if (useIndexed && indices != null) {
+        if (indices != null && sub.indexCount > 0) {
             ibo = glIdScratch[1]
             idxCount = sub.indexCount
             val idxBuf = ByteBuffer.allocateDirect(idxCount * 2)
@@ -545,23 +711,31 @@ class LinkpointGlRenderer(
         }
         extractFrustumPlanes(vpMatrix, frustumPlanes)
 
+        val activeEnv = snapshot.effectiveEnvironment()
+
         // PASS 1A: Sky Dome (depth write off)
-        drawSkyDome(snapshot.environment, elapsedSec)
+        drawSkyDome(activeEnv, elapsedSec)
 
         // PASS 1B: 256m Terrain Heightfield
         GLES30.glEnable(GLES30.GL_DEPTH_TEST)
         GLES30.glDepthMask(true)
-        terrainMesh?.let { drawTerrain(it, snapshot.environment, eye) }
+        terrainMesh?.let { drawTerrain(it, activeEnv, eye) }
 
         // PASS 1C: Opaque World Meshes/Prims & Real Avatars + Worn Attachments
-        drawWorldObjects(snapshot, eye, elapsedSec, drawDist, translucentPass = false)
+        drawWorldObjects(snapshot, eye, elapsedSec, drawDist, dtSec, translucentPass = false)
         drawAvatars(snapshot, eye, elapsedSec, drawDist)
+        drawWorldObjects(snapshot, activeEnv, eye, elapsedSec, drawDist, translucentPass = false)
+        drawAvatars(snapshot, activeEnv, eye, elapsedSec, drawDist)
 
         // PASS 1D: Animated Translucent Water Plane
-        drawWater(snapshot.terrain.waterHeight, snapshot.environment, eye, elapsedSec)
+        drawWater(snapshot.terrain.waterHeight, activeEnv, eye, elapsedSec)
 
         // PASS 1E: Translucent World Meshes/Prims
-        drawWorldObjects(snapshot, eye, elapsedSec, drawDist, translucentPass = true)
+        drawWorldObjects(snapshot, eye, elapsedSec, drawDist, dtSec, translucentPass = true)
+
+        // PASS 1F: Camera-Facing Alpha & Additive Particle System Billboards (`llParticleSystem`)
+        drawParticles(snapshot, eye, lastCameraAt, dtSec, elapsedSec)
+        drawWorldObjects(snapshot, activeEnv, eye, elapsedSec, drawDist, translucentPass = true)
 
         // PASS 2: Orthographic Avatar Attachment HUDs (SL Slots 31..38) inside Adaptive HudSafeRect
         val nowMs = System.currentTimeMillis()
@@ -636,6 +810,11 @@ class LinkpointGlRenderer(
                 deleteGpuMeshAsset(asset)
             }
             gpuMeshCache.clear()
+            for (buf in sculptGpuCache.values) {
+                deleteGpuBuffer(buf)
+            }
+            sculptGpuCache.clear()
+            flexiSimulators.clear()
             if (gpuTextureCache.isNotEmpty()) {
                 val ids = gpuTextureCache.values.toIntArray()
                 GLES30.glDeleteTextures(ids.size, ids, 0)
@@ -710,6 +889,7 @@ class LinkpointGlRenderer(
         val glTex = textureId?.let { gpuTextureCache[it] }
         return if (glTex != null && glTex != 0) {
             if (activeBoundTextureId != glTex) {
+                GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
                 GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, glTex)
                 activeBoundTextureId = glTex
             }
@@ -721,22 +901,119 @@ class LinkpointGlRenderer(
         }
     }
 
+    private fun bindPbrAuxTextureCached(unitIndex: Int, textureId: UUID?, useTexLoc: Int): Boolean {
+        val glTex = textureId?.let { gpuTextureCache[it] }
+        return if (glTex != null && glTex != 0) {
+            val prevBound = when (unitIndex) {
+                1 -> activeBoundOrmTexId
+                2 -> activeBoundNormalTexId
+                3 -> activeBoundEmissiveTexId
+                else -> -1
+            }
+            if (prevBound != glTex) {
+                GLES30.glActiveTexture(GLES30.GL_TEXTURE0 + unitIndex)
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, glTex)
+                when (unitIndex) {
+                    1 -> activeBoundOrmTexId = glTex
+                    2 -> activeBoundNormalTexId = glTex
+                    3 -> activeBoundEmissiveTexId = glTex
+                }
+                GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+            }
+            GLES30.glUniform1f(useTexLoc, 1f)
+            true
+        } else {
+            GLES30.glUniform1f(useTexLoc, 0f)
+            false
+        }
+    }
+
+    private fun setCullBackfaces(cullBack: Boolean) {
+        if (activeCullBackfaces != cullBack) {
+            activeCullBackfaces = cullBack
+            if (cullBack) {
+                GLES30.glEnable(GLES30.GL_CULL_FACE)
+                GLES30.glCullFace(GLES30.GL_BACK)
+            } else {
+                GLES30.glDisable(GLES30.GL_CULL_FACE)
+            }
+        }
+    }
+
     private fun resetBatchBindings() {
         activeBoundTextureId = -1
+        activeBoundOrmTexId = -1
+        activeBoundNormalTexId = -1
+        activeBoundEmissiveTexId = -1
         activeBoundVboId = -1
         activeBoundIboId = -1
     }
 
-    private fun drawSkyDome(env: EnvironmentPreset, timeSec: Float) {
+    private fun uploadMaterialUniforms(mat: FaceMaterialParams, objectFullbright: Boolean) {
+        val singleSided = mat.hasGltfMaterial && !mat.doubleSided
+        setCullBackfaces(singleSided)
+
+        GLES30.glUniform1f(primLocs.uFullbright, if (objectFullbright || mat.fullbright) 1f else 0f)
+        GLES30.glUniform4f(
+            primLocs.uMaterialParams,
+            mat.effectiveMetallic,
+            mat.effectiveRoughness,
+            mat.glow.coerceIn(0f, 1f),
+            mat.effectiveBumpStrength
+        )
+        GLES30.glUniform2f(
+            primLocs.uAlphaParams,
+            mat.alphaMode.code.toFloat(),
+            mat.alphaCutoff
+        )
+        GLES30.glUniform3f(
+            primLocs.uEmissiveFactor,
+            mat.emissiveColor.x.coerceAtLeast(0f),
+            mat.emissiveColor.y.coerceAtLeast(0f),
+            mat.emissiveColor.z.coerceAtLeast(0f)
+        )
+        GLES30.glUniform3f(
+            primLocs.uPbrExtraParams,
+            mat.normalScale,
+            mat.occlusionStrength.coerceIn(0f, 1f),
+            if (singleSided) 0f else 1f
+        )
+
+        bindPbrAuxTextureCached(1, mat.metallicRoughnessTextureId, primLocs.uUseMetallicRoughnessTex)
+        bindPbrAuxTextureCached(2, mat.normalTextureId, primLocs.uUseNormalTex)
+        bindPbrAuxTextureCached(3, mat.emissiveTextureId, primLocs.uUseEmissiveTex)
+    }
+
+    private fun bindPrimEnvironmentUniforms(env: RegionEnvironmentSettings, eye: Vec3) {
+        val sDir = env.sunDirection.normalized()
+        GLES30.glUniform3f(primLocs.uSunDir, sDir.x, sDir.y, sDir.z)
+        GLES30.glUniform3f(primLocs.uSunColor, env.sunlightColor.r, env.sunlightColor.g, env.sunlightColor.b)
+        GLES30.glUniform3f(primLocs.uFogColor, env.horizonColor.r, env.horizonColor.g, env.horizonColor.b)
+        GLES30.glUniform3f(primLocs.uSkyZenith, env.zenithColor.r, env.zenithColor.g, env.zenithColor.b)
+        GLES30.glUniform3f(primLocs.uEyePos, eye.x, eye.y, eye.z)
+        GLES30.glUniform1f(primLocs.uAmbient, env.ambientStrength)
+        GLES30.glUniform1f(primLocs.uHazeDensity, env.hazeDensity)
+        GLES30.glUniform1i(primLocs.uTex, 0)
+        GLES30.glUniform1i(primLocs.uMetallicRoughnessTex, 1)
+        GLES30.glUniform1i(primLocs.uNormalTex, 2)
+        GLES30.glUniform1i(primLocs.uEmissiveTex, 3)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+    }
+
+    private fun drawSkyDome(env: RegionEnvironmentSettings, timeSec: Float) {
         GLES30.glDisable(GLES30.GL_DEPTH_TEST)
         GLES30.glDepthMask(false)
         GLES30.glUseProgram(skyProgram)
 
-        GLES30.glUniform3f(skyLocs.uZenith, env.zenith.r, env.zenith.g, env.zenith.b)
-        GLES30.glUniform3f(skyLocs.uHorizon, env.horizon.r, env.horizon.g, env.horizon.b)
-        GLES30.glUniform3f(skyLocs.uSunColor, env.sunColor.r, env.sunColor.g, env.sunColor.b)
+        val sDir = env.sunDirection.normalized()
+        GLES30.glUniform3f(skyLocs.uZenith, env.zenithColor.r, env.zenithColor.g, env.zenithColor.b)
+        GLES30.glUniform3f(skyLocs.uHorizon, env.horizonColor.r, env.horizonColor.g, env.horizonColor.b)
+        GLES30.glUniform3f(skyLocs.uSunColor, env.sunlightColor.r, env.sunlightColor.g, env.sunlightColor.b)
+        GLES30.glUniform3f(skyLocs.uSunDir, sDir.x, sDir.y, sDir.z)
         GLES30.glUniform1f(skyLocs.uTime, timeSec)
         GLES30.glUniform1f(skyLocs.uPitch, orbitCamera.pitch)
+        GLES30.glUniform1f(skyLocs.uCloudDensity, env.cloudDensity)
+        GLES30.glUniform1f(skyLocs.uHazeDensity, env.hazeDensity)
 
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, skyQuadVbo)
         GLES30.glEnableVertexAttribArray(skyLocs.aPos)
@@ -746,7 +1023,7 @@ class LinkpointGlRenderer(
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
     }
 
-    private fun drawTerrain(mesh: GpuMeshBuffer, env: EnvironmentPreset, eye: Vec3) {
+    private fun drawTerrain(mesh: GpuMeshBuffer, env: RegionEnvironmentSettings, eye: Vec3) {
         GLES30.glUseProgram(terrainProgram)
         Matrix.setIdentityM(modelMatrix, 0)
         Matrix.multiplyMM(mvpMatrix, 0, vpMatrix, 0, modelMatrix, 0)
@@ -755,12 +1032,13 @@ class LinkpointGlRenderer(
         GLES30.glUniformMatrix4fv(terrainLocs.uMvp, 1, false, mvpMatrix, 0)
         GLES30.glUniformMatrix4fv(terrainLocs.uModel, 1, false, modelMatrix, 0)
         GLES30.glUniformMatrix3fv(terrainLocs.uNormalMat, 1, false, normalMatrix3, 0)
-        val sDir = env.sunDir.normalized()
+        val sDir = env.sunDirection.normalized()
         GLES30.glUniform3f(terrainLocs.uSunDir, sDir.x, sDir.y, sDir.z)
-        GLES30.glUniform3f(terrainLocs.uSunColor, env.sunColor.r, env.sunColor.g, env.sunColor.b)
-        GLES30.glUniform3f(terrainLocs.uFogColor, env.horizon.r, env.horizon.g, env.horizon.b)
+        GLES30.glUniform3f(terrainLocs.uSunColor, env.sunlightColor.r, env.sunlightColor.g, env.sunlightColor.b)
+        GLES30.glUniform3f(terrainLocs.uFogColor, env.horizonColor.r, env.horizonColor.g, env.horizonColor.b)
         GLES30.glUniform3f(terrainLocs.uEyePos, eye.x, eye.y, eye.z)
         GLES30.glUniform1f(terrainLocs.uAmbient, env.ambientStrength)
+        GLES30.glUniform1f(terrainLocs.uHazeDensity, env.hazeDensity)
 
         resetBatchBindings()
         enableVertexAttribs(terrainLocs.aPos, terrainLocs.aNormal, terrainLocs.aUv)
@@ -769,11 +1047,84 @@ class LinkpointGlRenderer(
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
     }
 
+    private fun applyPbrMaterialUniforms(transforms: PbrMaterialChannelTransforms) {
+        val bc = transforms.baseColor
+        GLES30.glUniform4f(primLocs.uBaseColorUvTr, bc.offsetU, bc.offsetV, bc.scaleU, bc.scaleV)
+        GLES30.glUniform1f(primLocs.uBaseColorUvRot, bc.rotationRad)
+
+        val nm = transforms.normal
+        GLES30.glUniform4f(primLocs.uNormalUvTr, nm.offsetU, nm.offsetV, nm.scaleU, nm.scaleV)
+        GLES30.glUniform1f(primLocs.uNormalUvRot, nm.rotationRad)
+        val normGl = transforms.normalTextureId?.let { gpuTextureCache[it] } ?: 0
+        if (normGl != 0) {
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, normGl)
+            GLES30.glUniform1f(primLocs.uUseNormalTex, 1f)
+        } else {
+            GLES30.glUniform1f(primLocs.uUseNormalTex, 0f)
+        }
+
+        val mr = transforms.metallicRoughness
+        GLES30.glUniform4f(primLocs.uMrUvTr, mr.offsetU, mr.offsetV, mr.scaleU, mr.scaleV)
+        GLES30.glUniform1f(primLocs.uMrUvRot, mr.rotationRad)
+        GLES30.glUniform3f(
+            primLocs.uOrmFactors,
+            transforms.occlusionStrength.coerceIn(0f, 1f),
+            transforms.roughnessFactor.coerceIn(0f, 1f),
+            transforms.metallicFactor.coerceIn(0f, 1f)
+        )
+        val alphaCutoff = when {
+            transforms === PbrMaterialChannelTransforms.IDENTITY -> 0.08f
+            transforms.alphaMode == "MASK" -> transforms.alphaCutoff.coerceIn(0.01f, 0.99f)
+            transforms.alphaMode == "BLEND" -> 0.01f
+            else -> -1.0f // explicit glTF OPAQUE never alpha-discards
+        }
+        GLES30.glUniform1f(primLocs.uAlphaCutoff, alphaCutoff)
+        val mrGl = (transforms.metallicRoughnessTextureId ?: transforms.occlusionTextureId)?.let { gpuTextureCache[it] } ?: 0
+        if (mrGl != 0) {
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, mrGl)
+            GLES30.glUniform1f(primLocs.uUseMrTex, 1f)
+        } else {
+            GLES30.glUniform1f(primLocs.uUseMrTex, 0f)
+        }
+
+        val em = transforms.emissive
+        GLES30.glUniform4f(primLocs.uEmissiveUvTr, em.offsetU, em.offsetV, em.scaleU, em.scaleV)
+        GLES30.glUniform1f(primLocs.uEmissiveUvRot, em.rotationRad)
+        val emGl = transforms.emissiveTextureId?.let { gpuTextureCache[it] } ?: 0
+        if (emGl != 0) {
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE3)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, emGl)
+            GLES30.glUniform1f(primLocs.uUseEmissiveTex, 1f)
+        } else {
+            GLES30.glUniform1f(primLocs.uUseEmissiveTex, 0f)
+        }
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+    }
+
+    private fun resolveSculptGpuMesh(sculpt: SculptParams): GpuMeshBuffer? {
+        val key = sculpt.sculptTextureId to sculpt.rawSculptType
+        sculptGpuCache[key]?.let { return it }
+        val bmp = retainedTextures[sculpt.sculptTextureId] ?: return null
+        val generated = ExtraParamsAndSculptGenerator.generateSculptMeshFromBitmap(bmp, sculpt) ?: return null
+        val sub = generated.submeshes.firstOrNull() ?: return null
+        val uploaded = uploadSubmeshToGpu(sub) ?: return null
+        while (sculptGpuCache.size >= 64) {
+            val oldest = sculptGpuCache.keys.firstOrNull() ?: break
+            deleteGpuBuffer(sculptGpuCache.remove(oldest))
+        }
+        sculptGpuCache[key] = uploaded
+        return uploaded
+    }
+
     private fun drawWorldObjects(
         snapshot: RenderSceneSnapshot,
+        env: RegionEnvironmentSettings,
         eye: Vec3,
         timeSec: Float,
         drawDistance: Float,
+        dtSec: Float = 0.016f,
         translucentPass: Boolean
     ) {
         GLES30.glUseProgram(primProgram)
@@ -784,16 +1135,39 @@ class LinkpointGlRenderer(
         GLES30.glUniform3f(primLocs.uFogColor, env.horizon.r, env.horizon.g, env.horizon.b)
         GLES30.glUniform3f(primLocs.uEyePos, eye.x, eye.y, eye.z)
         GLES30.glUniform1f(primLocs.uAmbient, env.ambientStrength)
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glUniform1i(primLocs.uTex, 0)
+        GLES30.glUniform1i(primLocs.uNormalTex, 1)
+        GLES30.glUniform1i(primLocs.uMrTex, 2)
+        GLES30.glUniform1i(primLocs.uEmissiveTex, 3)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+
+        val windVec = Vec3(0.85f + 0.35f * sin(timeSec * 1.4f), 0.30f * cos(timeSec * 1.1f), 0f)
+        bindPrimEnvironmentUniforms(env, eye)
 
         resetBatchBindings()
         enableVertexAttribs(primLocs.aPos, primLocs.aNormal, primLocs.aUv)
 
         for (obj in snapshot.worldObjects) {
             if (obj.shape == PrimShape.AVATAR) continue
-            val isTranslucent = obj.color.a < 0.98f
-            if (isTranslucent != translucentPass) continue
+            val streamedMesh = obj.meshAssetId?.let { gpuMeshCache[it] }
+            if (streamedMesh == null && obj.isMesh) continue
+
+            if (streamedMesh == null) {
+                val mat0 = obj.materialForFace(0)
+                val isTranslucent = mat0.alphaMode == MaterialAlphaMode.BLEND && obj.color.a < 0.98f
+                if (isTranslucent != translucentPass) continue
+            } else if (translucentPass) {
+                var anyTranslucentSubmesh = false
+                for ((faceIdx, _) in streamedMesh.submeshes) {
+                    val col = obj.faceColors[faceIdx] ?: obj.color
+                    val mat = obj.materialForFace(faceIdx)
+                    if (mat.alphaMode == MaterialAlphaMode.BLEND && col.a < 0.98f) {
+                        anyTranslucentSubmesh = true
+                        break
+                    }
+                }
+                if (!anyTranslucentSubmesh) continue
+            }
 
             // Fast draw-distance + 6-plane frustum sphere cull
             val maxDim = maxOf(obj.scale.x, obj.scale.y, obj.scale.z)
@@ -804,10 +1178,34 @@ class LinkpointGlRenderer(
 
             val streamedMesh = obj.meshAssetId?.let { gpuMeshCache[it] }
             if (streamedMesh == null && obj.isMesh) continue
+            val sculptGpuMesh = if (streamedMesh == null && obj.sculptParams?.isSculptedPrim == true) {
+                resolveSculptGpuMesh(obj.sculptParams)
+            } else null
 
             Matrix.setIdentityM(modelMatrix, 0)
-            Matrix.translateM(modelMatrix, 0, obj.position.x, obj.position.y, obj.position.z)
-            multiplyQuatRotation(modelMatrix, obj.rotation)
+            if (obj.isAnimesh) {
+                // Animesh (`AnimatedObject`): articulate independent pseudo-avatar skeletal pose
+                val phase = ((obj.uuid.leastSignificantBits and 0xFFFFL).toFloat() / 65535f) * 6.283f
+                val animPose = AvatarSkeletonHierarchy.evaluateProceduralBodyPose(
+                    animState = obj.animState,
+                    isTyping = false,
+                    timeSec = timeSec,
+                    heightMeters = obj.scale.z.coerceIn(0.6f, 3.0f),
+                    phaseOffset = phase
+                )
+                val worldPelvisShift = obj.rotation.rotate(animPose.pelvisOffset)
+                Matrix.translateM(
+                    modelMatrix, 0,
+                    obj.position.x + worldPelvisShift.x,
+                    obj.position.y + worldPelvisShift.y,
+                    obj.position.z + worldPelvisShift.z
+                )
+                multiplyQuatRotation(modelMatrix, obj.rotation)
+                multiplyQuatRotation(modelMatrix, (animPose.lowerBodyRotation * animPose.upperBodyRotation).normalized())
+            } else {
+                Matrix.translateM(modelMatrix, 0, obj.position.x, obj.position.y, obj.position.z)
+                multiplyQuatRotation(modelMatrix, obj.rotation)
+            }
             Matrix.scaleM(
                 modelMatrix, 0,
                 obj.scale.x.coerceAtLeast(0.005f),
@@ -820,21 +1218,55 @@ class LinkpointGlRenderer(
             GLES30.glUniformMatrix4fv(primLocs.uMvp, 1, false, mvpMatrix, 0)
             GLES30.glUniformMatrix4fv(primLocs.uModel, 1, false, modelMatrix, 0)
             GLES30.glUniformMatrix3fv(primLocs.uNormalMat, 1, false, normalMatrix3, 0)
-            GLES30.glUniform1f(primLocs.uFullbright, if (obj.isFullbright) 1f else 0f)
             val pulse = if (snapshot.selectedLocalId == obj.localId) 0.55f + 0.45f * sin(timeSec * 5f) else 0f
             GLES30.glUniform1f(primLocs.uSelectedPulse, pulse)
+            applyPbrMaterialUniforms(obj.pbrChannelTransforms)
 
             if (streamedMesh != null) {
                 for ((faceIdx, submesh) in streamedMesh.submeshes) {
-                    val faceTex = obj.faceTextures[faceIdx] ?: obj.defaultTextureId
+                    val faceTex = obj.faceTextures[faceIdx] ?: obj.pbrChannelTransforms.baseColorTextureId ?: obj.defaultTextureId
                     val faceCol = obj.faceColors[faceIdx] ?: obj.color
+                    val faceMat = obj.materialForFace(faceIdx)
+                    val faceTex = faceMat.baseColorTextureId ?: obj.faceTextures[faceIdx] ?: obj.defaultTextureId
+                    val faceCol = faceMat.baseColorFactor ?: obj.faceColors[faceIdx] ?: obj.color
+                    val faceTranslucent = faceMat.alphaMode == MaterialAlphaMode.BLEND && faceCol.a < 0.98f
+                    if (faceTranslucent != translucentPass) continue
                     if (SlBinaryParsers.isTransparentFace(faceTex, faceCol)) continue
                     bindTextureCached(faceTex, primLocs.uUseTex)
+                    uploadMaterialUniforms(faceMat, obj.isFullbright)
                     GLES30.glUniform4f(primLocs.uColor, faceCol.r, faceCol.g, faceCol.b, faceCol.a)
                     drawGpuMesh(primLocs.aPos, primLocs.aNormal, primLocs.aUv, submesh)
                 }
-            } else {
+            } else if (sculptGpuMesh != null) {
+                val texId = obj.faceTextures[0] ?: obj.defaultTextureId
+                val faceCol = obj.faceColors[0] ?: obj.color
+                if (!SlBinaryParsers.isTransparentFace(texId, faceCol)) {
+                    bindTextureCached(texId, primLocs.uUseTex)
+                    GLES30.glUniform4f(primLocs.uColor, faceCol.r, faceCol.g, faceCol.b, faceCol.a)
+                    drawGpuMesh(primLocs.aPos, primLocs.aNormal, primLocs.aUv, sculptGpuMesh)
+                }
+            } else if (obj.flexibleParams != null && flexiStreamingVbo != 0) {
                 if (SlBinaryParsers.isTransparentFace(obj.defaultTextureId, obj.color)) continue
+                val sim = flexiSimulators.getOrPut(obj.localId) { FlexiblePathSimulator(obj.flexibleParams) }
+                sim.step(obj.position, obj.rotation, obj.scale, dtSec, windVec)
+                sim.deformUnitMeshVertices(unitBoxSourceVerts, obj.position, obj.rotation, obj.scale, flexiDeformedVerts)
+
+                val flexBuf = ByteBuffer.allocateDirect(flexiDeformedVerts.size * 4)
+                    .order(ByteOrder.nativeOrder())
+                    .asFloatBuffer()
+                    .apply { put(flexiDeformedVerts); position(0) }
+                GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, flexiStreamingVbo)
+                GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, flexiDeformedVerts.size * 4, flexBuf, GLES30.GL_STREAM_DRAW)
+                activeBoundVboId = -1
+                val flexGpu = GpuMeshBuffer(flexiStreamingVbo, 0, boxMesh.vertexCount, 0)
+                bindTextureCached(obj.defaultTextureId, primLocs.uUseTex)
+                GLES30.glUniform4f(primLocs.uColor, obj.color.r, obj.color.g, obj.color.b, obj.color.a)
+                drawGpuMesh(primLocs.aPos, primLocs.aNormal, primLocs.aUv, flexGpu)
+            } else {
+                val mat0 = obj.materialForFace(0)
+                val baseTex = mat0.baseColorTextureId ?: obj.defaultTextureId
+                val baseCol = mat0.baseColorFactor ?: obj.color
+                if (SlBinaryParsers.isTransparentFace(baseTex, baseCol)) continue
                 val primMesh = when (obj.shape) {
                     PrimShape.BOX -> boxMesh
                     PrimShape.CYLINDER -> cylinderMesh
@@ -843,19 +1275,27 @@ class LinkpointGlRenderer(
                     PrimShape.PRISM -> prismMesh
                     PrimShape.AVATAR -> continue
                 }
-                bindTextureCached(obj.defaultTextureId, primLocs.uUseTex)
-                GLES30.glUniform4f(primLocs.uColor, obj.color.r, obj.color.g, obj.color.b, obj.color.a)
+                bindTextureCached(baseTex, primLocs.uUseTex)
+                uploadMaterialUniforms(mat0, obj.isFullbright)
+                GLES30.glUniform4f(primLocs.uColor, baseCol.r, baseCol.g, baseCol.b, baseCol.a)
                 drawGpuMesh(primLocs.aPos, primLocs.aNormal, primLocs.aUv, primMesh)
             }
         }
 
+        setCullBackfaces(false)
         disableVertexAttribs(primLocs.aPos, primLocs.aNormal, primLocs.aUv)
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
         GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, 0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
     }
 
-    private fun drawAvatars(snapshot: RenderSceneSnapshot, eye: Vec3, timeSec: Float, drawDistance: Float) {
+    private fun drawAvatars(
+        snapshot: RenderSceneSnapshot,
+        env: RegionEnvironmentSettings,
+        eye: Vec3,
+        timeSec: Float,
+        drawDistance: Float
+    ) {
         if (snapshot.avatars.isEmpty()) return
         GLES30.glUseProgram(primProgram)
         val env = snapshot.environment
@@ -865,8 +1305,13 @@ class LinkpointGlRenderer(
         GLES30.glUniform3f(primLocs.uFogColor, env.horizon.r, env.horizon.g, env.horizon.b)
         GLES30.glUniform3f(primLocs.uEyePos, eye.x, eye.y, eye.z)
         GLES30.glUniform1f(primLocs.uAmbient, env.ambientStrength)
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glUniform1i(primLocs.uTex, 0)
+        GLES30.glUniform1i(primLocs.uNormalTex, 1)
+        GLES30.glUniform1i(primLocs.uMrTex, 2)
+        GLES30.glUniform1i(primLocs.uEmissiveTex, 3)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        applyPbrMaterialUniforms(PbrMaterialChannelTransforms.IDENTITY)
+        bindPrimEnvironmentUniforms(env, eye)
 
         resetBatchBindings()
         enableVertexAttribs(primLocs.aPos, primLocs.aNormal, primLocs.aUv)
@@ -876,10 +1321,32 @@ class LinkpointGlRenderer(
             if (!av.isSelf && !isSphereVisible(av.position.x, av.position.y, av.position.z, 3.0f, eye, drawDistance)) {
                 continue
             }
+            applyPbrMaterialUniforms(PbrMaterialChannelTransforms.IDENTITY)
 
-            val yawDeg = av.yaw * 180f / PI.toFloat()
-            val bob = if (av.isFlying) sin(timeSec * 3.2f) * 0.10f else 0f
-            val pelvisZ = av.position.z + bob
+            val phase = ((av.agentId.leastSignificantBits and 0xFFFFL).toFloat() / 65535f) * 6.283f
+            val effectiveAnim = when {
+                av.animState != AvatarAnimState.STAND -> av.animState
+                av.isSitting -> AvatarAnimState.SIT
+                av.isFlying -> AvatarAnimState.HOVER
+                else -> AvatarAnimState.STAND
+            }
+            val bodyPose = AvatarSkeletonHierarchy.evaluateProceduralBodyPose(
+                animState = effectiveAnim,
+                isTyping = av.isTyping,
+                timeSec = timeSec,
+                heightMeters = av.heightMeters,
+                phaseOffset = phase
+            )
+            val baseWorldRot = if (av.parentId != 0) {
+                av.worldRotation.normalized()
+            } else {
+                Quat.fromYaw(av.yaw)
+            }
+            val worldPelvisShift = baseWorldRot.rotate(bodyPose.pelvisOffset)
+            val pelvisX = av.position.x + worldPelvisShift.x
+            val pelvisY = av.position.y + worldPelvisShift.y
+            val pelvisZ = av.position.z + worldPelvisShift.z
+
             val hScale = (av.heightMeters / 1.82f).coerceIn(0.68f, 1.38f)
             val torsoS = av.torsoScale.coerceIn(0.80f, 1.30f)
             val shoulderS = av.shoulderScale.coerceIn(0.82f, 1.28f)
@@ -900,16 +1367,11 @@ class LinkpointGlRenderer(
                 }
             }
 
-            fun drawClassicPart(
+            fun drawClassicMeshWithCurrentModel(
                 mesh: GpuMeshBuffer,
-                sx: Float, sy: Float, sz: Float,
                 fallbackColor: ColorRgba,
                 bakedTexId: UUID? = null
             ) {
-                Matrix.setIdentityM(modelMatrix, 0)
-                Matrix.translateM(modelMatrix, 0, av.position.x, av.position.y, pelvisZ)
-                Matrix.rotateM(modelMatrix, 0, yawDeg, 0f, 0f, 1f)
-                Matrix.scaleM(modelMatrix, 0, sx, sy, sz)
                 Matrix.multiplyMM(mvpMatrix, 0, vpMatrix, 0, modelMatrix, 0)
                 computeNormalMat3(modelMatrix, normalMatrix3)
 
@@ -919,26 +1381,62 @@ class LinkpointGlRenderer(
                 GLES30.glUniformMatrix4fv(primLocs.uModel, 1, false, modelMatrix, 0)
                 GLES30.glUniformMatrix3fv(primLocs.uNormalMat, 1, false, normalMatrix3, 0)
                 GLES30.glUniform4f(primLocs.uColor, tint.r, tint.g, tint.b, tint.a)
-                GLES30.glUniform1f(primLocs.uFullbright, 0f)
+                uploadMaterialUniforms(AVATAR_CLASSIC_MATERIAL, objectFullbright = false)
                 GLES30.glUniform1f(primLocs.uSelectedPulse, avPulse)
                 drawGpuMesh(primLocs.aPos, primLocs.aNormal, primLocs.aUv, mesh)
             }
 
-            // 1. Sculpted Organic Classic Humanoid Base (only draws zones NOT covered by loaded rigged meshes)
+            // 1. Sculpted Organic Classic Humanoid Base articulated by procedural hip / waist / neck pivots
             if (!riggedCoversLower) {
-                drawClassicPart(avatarLowerMesh, torsoS, torsoS, hScale * legS, AVATAR_PANTS_COLOR, av.bakedLowerTextureId)
+                Matrix.setIdentityM(modelMatrix, 0)
+                Matrix.translateM(modelMatrix, 0, pelvisX, pelvisY, pelvisZ)
+                multiplyQuatRotation(modelMatrix, baseWorldRot)
+                Matrix.translateM(modelMatrix, 0, 0f, 0f, -0.04f * hScale * legS)
+                multiplyQuatRotation(modelMatrix, bodyPose.lowerBodyRotation)
+                Matrix.scaleM(modelMatrix, 0, torsoS, torsoS, hScale * legS)
+                Matrix.translateM(modelMatrix, 0, 0f, 0f, 0.04f)
+                drawClassicMeshWithCurrentModel(avatarLowerMesh, AVATAR_PANTS_COLOR, av.bakedLowerTextureId)
             }
             if (!riggedCoversUpper) {
-                drawClassicPart(avatarUpperMesh, torsoS, shoulderS, hScale, av.shirtColor, av.bakedUpperTextureId)
+                Matrix.setIdentityM(modelMatrix, 0)
+                Matrix.translateM(modelMatrix, 0, pelvisX, pelvisY, pelvisZ)
+                multiplyQuatRotation(modelMatrix, baseWorldRot)
+                Matrix.translateM(modelMatrix, 0, 0f, 0f, 0.05f * hScale)
+                multiplyQuatRotation(modelMatrix, bodyPose.upperBodyRotation)
+                Matrix.scaleM(modelMatrix, 0, torsoS, shoulderS, hScale)
+                Matrix.translateM(modelMatrix, 0, 0f, 0f, -0.05f)
+                drawClassicMeshWithCurrentModel(avatarUpperMesh, av.shirtColor, av.bakedUpperTextureId)
             }
             if (!riggedCoversHead) {
-                drawClassicPart(avatarHeadMesh, headS, headS, hScale * headS, AVATAR_SKIN_COLOR, av.bakedHeadTextureId)
+                fun buildHeadModelMatrix() {
+                    Matrix.setIdentityM(modelMatrix, 0)
+                    Matrix.translateM(modelMatrix, 0, pelvisX, pelvisY, pelvisZ)
+                    multiplyQuatRotation(modelMatrix, baseWorldRot)
+                    Matrix.translateM(modelMatrix, 0, 0f, 0f, 0.05f * hScale)
+                    multiplyQuatRotation(modelMatrix, bodyPose.upperBodyRotation)
+                    Matrix.translateM(modelMatrix, 0, 0f, 0f, 0.49f * hScale)
+                    multiplyQuatRotation(modelMatrix, bodyPose.headRotation)
+                    Matrix.scaleM(modelMatrix, 0, headS, headS, hScale * headS)
+                    Matrix.translateM(modelMatrix, 0, 0f, 0f, -0.54f)
+                }
+                buildHeadModelMatrix()
+                drawClassicMeshWithCurrentModel(avatarHeadMesh, AVATAR_SKIN_COLOR, av.bakedHeadTextureId)
                 if (av.bakedHairTextureId != null && gpuTextureCache.containsKey(av.bakedHairTextureId)) {
-                    drawClassicPart(avatarHairCapMesh, headS, headS, hScale * headS, COLOR_WHITE, av.bakedHairTextureId)
+                    buildHeadModelMatrix()
+                    drawClassicMeshWithCurrentModel(avatarHairCapMesh, COLOR_WHITE, av.bakedHairTextureId)
+            // 1. Sculpted Organic Classic Humanoid Base (only draws zones NOT covered by loaded rigged meshes)
+            val avBakes = av.effectiveBakedTextures()
+                drawClassicPart(avatarLowerMesh, torsoS, torsoS, hScale * legS, AVATAR_PANTS_COLOR, avBakes[AvatarTextureIndex.LowerBaked])
+                drawClassicPart(avatarUpperMesh, torsoS, shoulderS, hScale, av.shirtColor, avBakes[AvatarTextureIndex.UpperBaked])
+                drawClassicPart(avatarHeadMesh, headS, headS, hScale * headS, AVATAR_SKIN_COLOR, avBakes[AvatarTextureIndex.HeadBaked])
+                val hairBake = avBakes[AvatarTextureIndex.HairBaked]
+                if (hairBake != null && gpuTextureCache.containsKey(hairBake)) {
+                    drawClassicPart(avatarHairCapMesh, headS, headS, hScale * headS, COLOR_WHITE, hairBake)
                 }
             }
 
-            // 2. Real Worn Avatar Mesh & Prim Attachments (root attachments AND multi-prim linkset children)
+            // 2. Real Worn Avatar Mesh & Prim Attachments (driven by animated skeleton bone hierarchy)
+            val animAvatar = if (av.animState == effectiveAnim) av else av.copy(animState = effectiveAnim)
             for (att in av.attachments) {
                 val gpuMesh = att.meshAssetId?.let { gpuMeshCache[it] }
                 if (gpuMesh == null && att.isMesh) continue
@@ -946,10 +1444,11 @@ class LinkpointGlRenderer(
 
                 AvatarSkeletonHierarchy.buildAttachmentModelMatrix(
                     attachment = att,
-                    avatar = av,
-                    pelvisBobZ = bob,
+                    avatar = animAvatar,
+                    pelvisBobZ = 0f,
                     isRiggedMesh = isRigged,
-                    outMatrix = modelMatrix
+                    outMatrix = modelMatrix,
+                    animTimeSec = timeSec
                 )
                 Matrix.multiplyMM(mvpMatrix, 0, vpMatrix, 0, modelMatrix, 0)
                 computeNormalMat3(modelMatrix, normalMatrix3)
@@ -957,16 +1456,26 @@ class LinkpointGlRenderer(
                 GLES30.glUniformMatrix4fv(primLocs.uMvp, 1, false, mvpMatrix, 0)
                 GLES30.glUniformMatrix4fv(primLocs.uModel, 1, false, modelMatrix, 0)
                 GLES30.glUniformMatrix3fv(primLocs.uNormalMat, 1, false, normalMatrix3, 0)
-                GLES30.glUniform1f(primLocs.uFullbright, if (att.isFullbright) 1f else 0f)
                 GLES30.glUniform1f(primLocs.uSelectedPulse, avPulse * 0.5f)
+                applyPbrMaterialUniforms(att.pbrChannelTransforms)
 
                 if (gpuMesh != null) {
                     for ((faceIdx, submesh) in gpuMesh.submeshes) {
-                        val faceTex = att.faceTextures[faceIdx] ?: att.defaultTextureId
+                        val faceTex = att.faceTextures[faceIdx] ?: att.pbrChannelTransforms.baseColorTextureId ?: att.defaultTextureId
                         val faceCol = att.faceColors[faceIdx] ?: att.color
                         if (SlBinaryParsers.isTransparentFace(faceTex, faceCol)) continue
                         bindTextureCached(faceTex, primLocs.uUseTex)
+                        uploadMaterialUniforms(att.materialForFace(faceIdx), att.isFullbright)
                         GLES30.glUniform4f(primLocs.uColor, faceCol.r, faceCol.g, faceCol.b, faceCol.a)
+                        val isBomFace = AvatarTextureIndex.isBomMagicTexture(faceTex)
+                        val resolvedTex = if (isBomFace) av.resolveAttachmentFaceTexture(faceTex) else faceTex
+                        val textured = bindTextureCached(resolvedTex, primLocs.uUseTex)
+                        val effectiveCol = when {
+                            isBomFace && textured -> COLOR_WHITE
+                            isBomFace -> AVATAR_SKIN_COLOR
+                            else -> faceCol
+                        }
+                        GLES30.glUniform4f(primLocs.uColor, effectiveCol.r, effectiveCol.g, effectiveCol.b, effectiveCol.a)
                         drawGpuMesh(primLocs.aPos, primLocs.aNormal, primLocs.aUv, submesh)
                     }
                 } else {
@@ -979,14 +1488,57 @@ class LinkpointGlRenderer(
                         else -> boxMesh
                     }
                     bindTextureCached(att.defaultTextureId, primLocs.uUseTex)
+                    uploadMaterialUniforms(att.materialForFace(0), att.isFullbright)
                     GLES30.glUniform4f(primLocs.uColor, att.color.r, att.color.g, att.color.b, att.color.a)
+                    val isBomFace = AvatarTextureIndex.isBomMagicTexture(att.defaultTextureId)
+                    val resolvedTex = if (isBomFace) av.resolveAttachmentFaceTexture(att.defaultTextureId) else att.defaultTextureId
+                    val textured = bindTextureCached(resolvedTex, primLocs.uUseTex)
+                    val effectiveCol = when {
+                        isBomFace && textured -> COLOR_WHITE
+                        isBomFace -> AVATAR_SKIN_COLOR
+                        else -> att.color
+                    }
+                    GLES30.glUniform4f(primLocs.uColor, effectiveCol.r, effectiveCol.g, effectiveCol.b, effectiveCol.a)
                     drawGpuMesh(primLocs.aPos, primLocs.aNormal, primLocs.aUv, fallbackMesh)
                 }
             }
+            applyPbrMaterialUniforms(PbrMaterialChannelTransforms.IDENTITY)
 
-            if (av.isFlying) {
+            // 3. Holographic typing gesture keypads at animated wrists when ANIM_AGENT_TYPE is active
+            if (av.isTyping) {
+                GLES30.glUniform1f(primLocs.uUseTex, 0f)
+                uploadMaterialUniforms(EMISSIVE_FX_MATERIAL, objectFullbright = true)
+                GLES30.glUniform1f(primLocs.uSelectedPulse, 0f)
+                for (handPoint in TYPING_HAND_SLOTS) {
+                    val wristLocal = AvatarSkeletonHierarchy.resolveAttachmentPointPelvis(
+                        attachPoint = handPoint,
+                        avatar = animAvatar,
+                        animTimeSec = timeSec
+                    )
+                    val handWorldPos = baseWorldRot.rotate(wristLocal.position)
+                    Matrix.setIdentityM(modelMatrix, 0)
+                    Matrix.translateM(
+                        modelMatrix, 0,
+                        pelvisX + handWorldPos.x,
+                        pelvisY + handWorldPos.y,
+                        pelvisZ + handWorldPos.z
+                    )
+                    multiplyQuatRotation(modelMatrix, baseWorldRot)
+                    Matrix.scaleM(modelMatrix, 0, 0.14f, 0.14f, 0.03f)
+                    Matrix.multiplyMM(mvpMatrix, 0, vpMatrix, 0, modelMatrix, 0)
+                    computeNormalMat3(modelMatrix, normalMatrix3)
+                    GLES30.glUniformMatrix4fv(primLocs.uMvp, 1, false, mvpMatrix, 0)
+                    GLES30.glUniformMatrix4fv(primLocs.uModel, 1, false, modelMatrix, 0)
+                    GLES30.glUniformMatrix3fv(primLocs.uNormalMat, 1, false, normalMatrix3, 0)
+                    val keyGlow = 0.55f + 0.35f * sin(timeSec * 16f + handPoint * 1.5f)
+                    GLES30.glUniform4f(primLocs.uColor, 0.25f, 0.88f, 1.0f, keyGlow)
+                    drawGpuMesh(primLocs.aPos, primLocs.aNormal, primLocs.aUv, cylinderMesh)
+                }
+            }
+
+            if (av.isFlying || effectiveAnim == AvatarAnimState.FLY || effectiveAnim == AvatarAnimState.HOVER) {
                 Matrix.setIdentityM(modelMatrix, 0)
-                Matrix.translateM(modelMatrix, 0, av.position.x, av.position.y, pelvisZ - av.heightMeters * 0.48f)
+                Matrix.translateM(modelMatrix, 0, pelvisX, pelvisY, pelvisZ - av.heightMeters * 0.48f)
                 Matrix.scaleM(modelMatrix, 0, 0.78f, 0.78f, 0.16f)
                 Matrix.multiplyMM(mvpMatrix, 0, vpMatrix, 0, modelMatrix, 0)
                 computeNormalMat3(modelMatrix, normalMatrix3)
@@ -995,36 +1547,156 @@ class LinkpointGlRenderer(
                 GLES30.glUniformMatrix4fv(primLocs.uModel, 1, false, modelMatrix, 0)
                 GLES30.glUniformMatrix3fv(primLocs.uNormalMat, 1, false, normalMatrix3, 0)
                 GLES30.glUniform4f(primLocs.uColor, 0.22f, 0.83f, 0.98f, 0.65f)
-                GLES30.glUniform1f(primLocs.uFullbright, 1f)
+                uploadMaterialUniforms(EMISSIVE_FX_MATERIAL, objectFullbright = true)
                 GLES30.glUniform1f(primLocs.uSelectedPulse, 0f)
                 drawGpuMesh(primLocs.aPos, primLocs.aNormal, primLocs.aUv, torusMesh)
             }
         }
 
+        setCullBackfaces(false)
         disableVertexAttribs(primLocs.aPos, primLocs.aNormal, primLocs.aUv)
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
         GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, 0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
     }
 
-    private fun drawWater(waterHeight: Float, env: EnvironmentPreset, eye: Vec3, timeSec: Float) {
+    private fun drawWater(waterHeight: Float, env: RegionEnvironmentSettings, eye: Vec3, timeSec: Float) {
         GLES30.glUseProgram(waterProgram)
         GLES30.glDepthMask(false)
         Matrix.setIdentityM(modelMatrix, 0)
         Matrix.translateM(modelMatrix, 0, 0f, 0f, waterHeight)
         Matrix.multiplyMM(mvpMatrix, 0, vpMatrix, 0, modelMatrix, 0)
 
+        val sDir = env.sunDirection.normalized()
         GLES30.glUniformMatrix4fv(waterLocs.uMvp, 1, false, mvpMatrix, 0)
         GLES30.glUniform1f(waterLocs.uTime, timeSec)
-        GLES30.glUniform4f(waterLocs.uWaterTint, env.waterTint.r, env.waterTint.g, env.waterTint.b, env.waterTint.a)
-        GLES30.glUniform3f(waterLocs.uHorizon, env.horizon.r, env.horizon.g, env.horizon.b)
+        GLES30.glUniform4f(
+            waterLocs.uWaterTint,
+            env.waterFogColor.r,
+            env.waterFogColor.g,
+            env.waterFogColor.b,
+            env.waterFogColor.a
+        )
+        GLES30.glUniform3f(waterLocs.uHorizon, env.horizonColor.r, env.horizonColor.g, env.horizonColor.b)
+        GLES30.glUniform3f(waterLocs.uZenith, env.zenithColor.r, env.zenithColor.g, env.zenithColor.b)
+        GLES30.glUniform3f(waterLocs.uSunDir, sDir.x, sDir.y, sDir.z)
+        GLES30.glUniform3f(waterLocs.uSunColor, env.sunlightColor.r, env.sunlightColor.g, env.sunlightColor.b)
         GLES30.glUniform3f(waterLocs.uEyePos, eye.x, eye.y, eye.z)
+        GLES30.glUniform3f(
+            waterLocs.uNormalScale,
+            env.waterNormalScale.x,
+            env.waterNormalScale.y,
+            env.waterNormalScale.z
+        )
+        GLES30.glUniform2f(waterLocs.uFresnelParams, env.fresnelScale, env.fresnelOffset)
 
         resetBatchBindings()
         enableVertexAttribs(waterLocs.aPos, -1, waterLocs.aUv)
         drawGpuMesh(waterLocs.aPos, -1, waterLocs.aUv, waterMesh)
         disableVertexAttribs(waterLocs.aPos, -1, waterLocs.aUv)
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+        GLES30.glDepthMask(true)
+    }
+
+    /**
+     * Pass 1F: Simulates & renders camera-facing alpha-blended and additive particle quads (`llParticleSystem`).
+     */
+    private fun drawParticles(
+        snapshot: RenderSceneSnapshot,
+        eye: Vec3,
+        cameraForward: Vec3,
+        dtSec: Float,
+        elapsedSec: Float
+    ) {
+        if (particleVbo == 0 || particleQuadIbo == 0) return
+
+        particleEngine.syncSceneObjects(snapshot.worldObjects, elapsedSec)
+        if (particleEngine.activeEmitterCount == 0 && particleEngine.liveParticleCount == 0) return
+
+        val positions = HashMap<UUID, Vec3>(snapshot.worldObjects.size + snapshot.avatars.size)
+        val rotations = HashMap<UUID, Quat>(snapshot.worldObjects.size)
+        for (obj in snapshot.worldObjects) {
+            positions[obj.uuid] = obj.position
+            rotations[obj.uuid] = obj.rotation
+        }
+        for (av in snapshot.avatars) {
+            positions[av.agentId] = av.position
+        }
+
+        val windVec = Vec3(0.55f * sin(elapsedSec * 0.7f), 0.35f * cos(elapsedSec * 0.5f), 0f)
+        val frames = particleEngine.update(dtSec, positions, rotations, windVec, snapshot.terrain.waterHeight)
+        if (frames.isEmpty()) return
+
+        val batches = particleEngine.buildBillboardGeometry(frames, eye, cameraForward, particleVertexScratch)
+        if (batches.isEmpty()) return
+
+        val totalQuads = batches.sumOf { it.quadCount }
+        val totalFloats = totalQuads *
+            ParticleSystemEngine.VERTICES_PER_PARTICLE *
+            ParticleSystemEngine.FLOATS_PER_VERTEX
+        particleDirectBuf.clear()
+        particleDirectBuf.put(particleVertexScratch, 0, totalFloats)
+        particleDirectBuf.position(0)
+
+        GLES30.glEnable(GLES30.GL_DEPTH_TEST)
+        GLES30.glDepthMask(false)
+        GLES30.glUseProgram(particleProgram)
+        GLES30.glUniformMatrix4fv(particleLocs.uVp, 1, false, vpMatrix, 0)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glUniform1i(particleLocs.uTex, 0)
+
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, particleVbo)
+        GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, totalFloats * 4, particleDirectBuf, GLES30.GL_STREAM_DRAW)
+        GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, particleQuadIbo)
+
+        val strideBytes = ParticleSystemEngine.FLOATS_PER_VERTEX * 4
+        if (particleLocs.aPos >= 0) {
+            GLES30.glEnableVertexAttribArray(particleLocs.aPos)
+            GLES30.glVertexAttribPointer(particleLocs.aPos, 3, GLES30.GL_FLOAT, false, strideBytes, 0)
+        }
+        if (particleLocs.aUv >= 0) {
+            GLES30.glEnableVertexAttribArray(particleLocs.aUv)
+            GLES30.glVertexAttribPointer(particleLocs.aUv, 2, GLES30.GL_FLOAT, false, strideBytes, 12)
+        }
+        if (particleLocs.aColor >= 0) {
+            GLES30.glEnableVertexAttribArray(particleLocs.aColor)
+            GLES30.glVertexAttribPointer(particleLocs.aColor, 4, GLES30.GL_FLOAT, false, strideBytes, 20)
+        }
+        if (particleLocs.aGlow >= 0) {
+            GLES30.glEnableVertexAttribArray(particleLocs.aGlow)
+            GLES30.glVertexAttribPointer(particleLocs.aGlow, 1, GLES30.GL_FLOAT, false, strideBytes, 36)
+        }
+
+        resetBatchBindings()
+        var currentAdditive = false
+        GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+
+        for (batch in batches) {
+            if (batch.additiveBlend != currentAdditive) {
+                currentAdditive = batch.additiveBlend
+                if (currentAdditive) {
+                    GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE)
+                } else {
+                    GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+                }
+            }
+            bindTextureCached(batch.textureId, particleLocs.uUseTex)
+            GLES30.glDrawElements(
+                GLES30.GL_TRIANGLES,
+                batch.quadCount * ParticleSystemEngine.INDICES_PER_PARTICLE,
+                GLES30.GL_UNSIGNED_SHORT,
+                batch.firstQuadIndex * ParticleSystemEngine.INDICES_PER_PARTICLE * 2
+            )
+        }
+
+        if (particleLocs.aPos >= 0) GLES30.glDisableVertexAttribArray(particleLocs.aPos)
+        if (particleLocs.aUv >= 0) GLES30.glDisableVertexAttribArray(particleLocs.aUv)
+        if (particleLocs.aColor >= 0) GLES30.glDisableVertexAttribArray(particleLocs.aColor)
+        if (particleLocs.aGlow >= 0) GLES30.glDisableVertexAttribArray(particleLocs.aGlow)
+        GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+        GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, 0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
         GLES30.glDepthMask(true)
     }
 
@@ -1501,7 +2173,7 @@ class LinkpointGlRenderer(
             }
         """
 
-        private const val PRIM_FS = """#version 300 es
+        internal const val PRIM_FS = """#version 300 es
             precision mediump float;
             in vec3 vWorldPos;
             in vec3 vNormal;
@@ -1516,28 +2188,82 @@ class LinkpointGlRenderer(
             uniform float uSelectedPulse;
             uniform sampler2D uTex;
             uniform float uUseTex;
+            uniform vec4 uBaseColorUvTr;
+            uniform float uBaseColorUvRot;
+            uniform sampler2D uNormalTex;
+            uniform float uUseNormalTex;
+            uniform vec4 uNormalUvTr;
+            uniform float uNormalUvRot;
+            uniform sampler2D uMrTex;
+            uniform float uUseMrTex;
+            uniform vec4 uMrUvTr;
+            uniform float uMrUvRot;
+            uniform vec3 uOrmFactors;
+            uniform float uAlphaCutoff;
+            uniform sampler2D uEmissiveTex;
+            uniform float uUseEmissiveTex;
+            uniform vec4 uEmissiveUvTr;
+            uniform float uEmissiveUvRot;
             out vec4 fragColor;
+
+            vec2 transformChannelUv(vec2 uv, vec4 tr, float rot) {
+                vec2 s = uv * tr.zw;
+                float c = cos(rot);
+                float sn = sin(rot);
+                return vec2(c * s.x - sn * s.y + tr.x, sn * s.x + c * s.y + tr.y);
+            }
+
             void main() {
+                vec2 baseUv = transformChannelUv(vUv, uBaseColorUvTr, uBaseColorUvRot);
                 vec4 baseCol = uColor;
                 if (uUseTex > 0.5) {
-                    vec4 texCol = texture(uTex, vUv);
+                    vec4 texCol = texture(uTex, baseUv);
                     baseCol *= texCol;
-                    if (baseCol.a < 0.08) discard;
+                    if (uAlphaCutoff < 0.0) {
+                        baseCol.a = 1.0;
+                    } else if (baseCol.a < uAlphaCutoff) {
+                        discard;
+                    }
                 }
                 vec3 n = normalize(vNormal);
                 if (!gl_FrontFacing) {
                     n = -n;
                 }
+                if (uUseNormalTex > 0.5) {
+                    vec2 normUv = transformChannelUv(vUv, uNormalUvTr, uNormalUvRot);
+                    vec3 tangentSample = texture(uNormalTex, normUv).xyz * 2.0 - 1.0;
+                    n = normalize(n + tangentSample * 0.35);
+                }
+
+                float occlusion = 1.0;
+                float roughness = 0.55;
+                float metallic = 0.05;
+                if (uUseMrTex > 0.5) {
+                    vec2 mrUv = transformChannelUv(vUv, uMrUvTr, uMrUvRot);
+                    vec4 mrSample = texture(uMrTex, mrUv);
+                    // Second Life glTF 2.0 ORM channel convention: R = occlusion, G = roughness, B = metalness
+                    occlusion = mix(1.0, clamp(mrSample.r, 0.0, 1.0), uOrmFactors.x);
+                    roughness = clamp(mrSample.g * uOrmFactors.y, 0.04, 1.0);
+                    metallic = clamp(mrSample.b * uOrmFactors.z, 0.0, 1.0);
+                }
+
                 vec3 l = normalize(uSunDir);
                 vec3 v = normalize(uEyePos - vWorldPos);
                 float diff = max(dot(n, l), 0.0);
                 float backFill = max(dot(n, -l), 0.0) * 0.22;
                 float hemi = mix(0.80, 1.15, n.z * 0.5 + 0.5);
                 vec3 hVec = normalize(l + v);
-                float spec = pow(max(dot(n, hVec), 0.0), 24.0) * 0.20;
+                float shininess = mix(64.0, 10.0, roughness);
+                float specStrength = mix(0.20, 0.55, metallic);
+                float spec = pow(max(dot(n, hVec), 0.0), shininess) * specStrength;
 
-                vec3 lit = baseCol.rgb * (uAmbient * hemi + backFill + diff * uSunColor * 0.85) + uSunColor * spec;
+                vec3 lit = baseCol.rgb * (uAmbient * hemi * occlusion + backFill * occlusion + diff * uSunColor * (0.85 - metallic * 0.35)) + uSunColor * spec;
                 lit = mix(lit, baseCol.rgb * 1.12, uFullbright);
+
+                if (uUseEmissiveTex > 0.5) {
+                    vec2 emUv = transformChannelUv(vUv, uEmissiveUvTr, uEmissiveUvRot);
+                    lit += texture(uEmissiveTex, emUv).rgb;
+                }
 
                 float edge = smoothstep(0.035, 0.0, min(min(vUv.x, 1.0 - vUv.x), min(vUv.y, 1.0 - vUv.y)));
                 float untexturedEdge = (1.0 - uUseTex) * 0.08;
@@ -1546,6 +2272,49 @@ class LinkpointGlRenderer(
                 float dist = length(vWorldPos - uEyePos);
                 float fog = clamp((dist - 65.0) / 155.0, 0.0, 0.78);
                 fragColor = vec4(mix(lit, uFogColor, fog), baseCol.a);
+            }
+        """
+
+        private const val PARTICLE_VS = """#version 300 es
+            in vec3 aPos;
+            in vec2 aUv;
+            in vec4 aColor;
+            in float aGlow;
+            uniform mat4 uVp;
+            out vec2 vUv;
+            out vec4 vColor;
+            out float vGlow;
+            void main() {
+                vUv = aUv;
+                vColor = aColor;
+                vGlow = aGlow;
+                gl_Position = uVp * vec4(aPos, 1.0);
+            }
+        """
+
+        private const val PARTICLE_FS = """#version 300 es
+            precision mediump float;
+            in vec2 vUv;
+            in vec4 vColor;
+            in float vGlow;
+            uniform sampler2D uTex;
+            uniform float uUseTex;
+            out vec4 fragColor;
+            void main() {
+                vec4 col = vColor;
+                if (uUseTex > 0.5) {
+                    col *= texture(uTex, vUv);
+                } else {
+                    vec2 centered = vUv * 2.0 - 1.0;
+                    float r2 = dot(centered, centered);
+                    if (r2 > 1.0) discard;
+                    float radial = exp(-r2 * 2.8) * (1.0 - r2);
+                    col.rgb += vec3(vGlow * radial * 0.65);
+                    col.a *= clamp(radial * 1.35 + vGlow * 0.35, 0.0, 1.0);
+                }
+                if (col.a < 0.005) discard;
+                col.rgb *= (1.0 + vGlow * 0.85);
+                fragColor = col;
             }
         """
 
@@ -1618,5 +2387,16 @@ class LinkpointGlRenderer(
                 fragColor = vec4(col, base.a);
             }
         """
+        private val AVATAR_CLASSIC_MATERIAL = FaceMaterialParams(
+            shininess = 1,
+            roughnessFactor = 0.68f,
+            metallicFactor = 0.04f,
+            alphaMode = MaterialAlphaMode.BLEND
+        )
+        private val EMISSIVE_FX_MATERIAL = FaceMaterialParams(
+            shininess = 2,
+            glow = 0.65f,
+            fullbright = true,
+        private val TYPING_HAND_SLOTS = intArrayOf(5, 6)
     }
 }

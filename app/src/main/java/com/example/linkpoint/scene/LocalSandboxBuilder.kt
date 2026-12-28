@@ -1,5 +1,11 @@
 package com.example.linkpoint.scene
 
+import com.example.linkpoint.render.FlexibleParams
+import com.example.linkpoint.render.LightParams
+import com.example.linkpoint.render.PartDataConfig
+import com.example.linkpoint.render.ParticleBlendFunc
+import com.example.linkpoint.render.ParticleFlags
+import com.example.linkpoint.render.ParticlePattern
 import java.util.UUID
 import kotlin.math.cos
 import kotlin.math.exp
@@ -12,6 +18,9 @@ import kotlin.math.sqrt
  * and touch-interactive Avatar Attachment HUDs (Slots 31..38) offline.
  */
 object LocalSandboxBuilder {
+
+    val SANDBOX_RLV_RELAY_UUID: UUID = UUID.fromString("88888888-8888-4888-8888-888888888888")
+    val SANDBOX_RLV_CHAIR_UUID: UUID = UUID.fromString("99999999-9999-4999-8999-999999999999")
 
     fun buildTerrain(): TerrainGrid {
         val grid = TerrainGrid(gridSize = 65, waterHeight = 20.0f)
@@ -50,21 +59,115 @@ object LocalSandboxBuilder {
                 position = Vec3(128f, 128f, groundZ(128f, 128f, 0.25f)),
                 scale = Vec3(14f, 14f, 0.5f),
                 color = ColorRgba(0.14f, 0.19f, 0.27f, 1f),
+                defaultMaterial = FaceMaterialParams(shininess = 2, bumpiness = 6, roughnessFactor = 0.34f, metallicFactor = 0.25f),
                 isTouchable = true
             )
         )
-        // Floating Nexus Crystal & Orbital Rings
+        // Floating Nexus Crystal & Orbital Rings (with live beacon aura particle emitter)
         objs.add(
             SceneObject(
                 localId = nextId++,
                 name = "Aether Nexus Beacon",
-                description = "Scripted touch-interactive crystal beacon (Tap to cycle glow)",
+                description = "Scripted touch-interactive crystal beacon emitting additive glow particles (Tap to cycle glow)",
                 shape = PrimShape.SPHERE,
                 position = Vec3(128f, 134f, groundZ(128f, 134f, 4.2f)),
                 scale = Vec3(2.2f, 2.2f, 3.0f),
                 color = ColorRgba(0.22f, 0.78f, 0.98f, 0.88f),
+                defaultMaterial = FaceMaterialParams(shininess = 3, glow = 0.55f, fullbright = true, roughnessFactor = 0.08f),
                 isFullbright = true,
-                isScripted = true
+                isScripted = true,
+                lightParams = LightParams(
+                    color = ColorRgba(0.22f, 0.82f, 1.0f, 1f),
+                    intensity = 0.9f,
+                    radius = 12f,
+                    falloff = 0.75f
+                ),
+                partData = PartDataConfig(
+                    crc = 0x51A09,
+                    pattern = ParticlePattern.EXPLODE,
+                    burstRate = 0.14f,
+                    burstRadius = 1.25f,
+                    burstSpeedMin = 0.35f,
+                    burstSpeedMax = 0.95f,
+                    burstPartCount = 3,
+                    acceleration = Vec3(0f, 0f, 0.45f),
+                    dataFlags = ParticleFlags.INTERP_COLOR or
+                        ParticleFlags.INTERP_SCALE or
+                        ParticleFlags.EMISSIVE or
+                        ParticleFlags.DATA_GLOW or
+                        ParticleFlags.DATA_BLEND,
+                    partMaxAge = 2.8f,
+                    startColor = ColorRgba(0.35f, 0.92f, 1.0f, 0.88f),
+                    endColor = ColorRgba(0.96f, 0.62f, 0.12f, 0.0f),
+                    startScaleX = 0.28f,
+                    startScaleY = 0.28f,
+                    endScaleX = 0.06f,
+                    endScaleY = 0.06f,
+                    startGlow = 0.55f,
+                    endGlow = 0.05f,
+                    blendFuncSource = ParticleBlendFunc.SOURCE_ALPHA,
+                    blendFuncDest = ParticleBlendFunc.ONE
+                )
+            )
+        )
+        // Live Plaza Fountain Emitter (`llParticleSystem` ANGLE_CONE + BOUNCE + WIND)
+        objs.add(
+            SceneObject(
+                localId = nextId++,
+                name = "Plaza Aether Fountain",
+                description = "Live llParticleSystem fountain emitter demonstrating cone spray, gravity arc, and bounce",
+                shape = PrimShape.CYLINDER,
+                position = Vec3(128f, 129.2f, groundZ(128f, 129.2f, 0.40f)),
+                scale = Vec3(2.4f, 2.4f, 0.80f),
+                color = ColorRgba(0.18f, 0.34f, 0.48f, 1f),
+                isScripted = true,
+                partData = PartDataConfig(
+                    crc = 0xF007A1,
+                    pattern = ParticlePattern.ANGLE_CONE,
+                    innerAngle = 0.04f,
+                    outerAngle = 0.34f,
+                    burstRate = 0.08f,
+                    burstRadius = 0.18f,
+                    burstSpeedMin = 3.1f,
+                    burstSpeedMax = 4.4f,
+                    burstPartCount = 4,
+                    acceleration = Vec3(0f, 0f, -2.6f),
+                    dataFlags = ParticleFlags.INTERP_COLOR or
+                        ParticleFlags.INTERP_SCALE or
+                        ParticleFlags.BOUNCE or
+                        ParticleFlags.WIND or
+                        ParticleFlags.EMISSIVE or
+                        ParticleFlags.DATA_GLOW,
+                    partMaxAge = 2.5f,
+                    startColor = ColorRgba(0.42f, 0.90f, 1.0f, 0.92f),
+                    endColor = ColorRgba(0.16f, 0.54f, 0.96f, 0.0f),
+                    startScaleX = 0.22f,
+                    startScaleY = 0.22f,
+                    endScaleX = 0.09f,
+                    endScaleY = 0.09f,
+                    startGlow = 0.35f,
+                    endGlow = 0.0f
+                )
+            )
+        )
+        // Flexible Wind Pennant (`ExtraParams 0x10`)
+        objs.add(
+            SceneObject(
+                localId = nextId++,
+                name = "Archipelago Wind Pennant",
+                description = "Flexible prim (ExtraParams 0x10) demonstrating live wind sway & gravity sag",
+                shape = PrimShape.BOX,
+                position = Vec3(132.5f, 126.5f, groundZ(132.5f, 126.5f, 1.9f)),
+                scale = Vec3(0.16f, 0.95f, 3.8f),
+                color = ColorRgba(0.18f, 0.76f, 0.94f, 0.95f),
+                flexibleParams = FlexibleParams(
+                    softness = 2,
+                    numFlexiSections = 5,
+                    tension = 1.2f,
+                    airFriction = 2.0f,
+                    gravity = 0.35f,
+                    windSensitivity = 1.8f
+                )
             )
         )
         objs.add(
@@ -76,6 +179,7 @@ object LocalSandboxBuilder {
                 position = Vec3(128f, 134f, groundZ(128f, 134f, 4.2f)),
                 scale = Vec3(5.6f, 5.6f, 5.6f),
                 color = ColorRgba(0.96f, 0.62f, 0.06f, 0.95f),
+                defaultMaterial = FaceMaterialParams(shininess = 3, glow = 0.38f, metallicFactor = 0.88f, roughnessFactor = 0.16f),
                 isFullbright = true,
                 isScripted = true
             )
@@ -97,6 +201,7 @@ object LocalSandboxBuilder {
                     rotation = Quat.fromYaw(ang),
                     scale = Vec3(1.5f, 1.5f, h),
                     color = if (idx % 2 == 0) ColorRgba(0.16f, 0.22f, 0.32f, 1f) else ColorRgba(0.20f, 0.30f, 0.42f, 1f),
+                    defaultMaterial = FaceMaterialParams(shininess = 3, bumpiness = 4, metallicFactor = 0.65f, roughnessFactor = 0.20f),
                     isTouchable = true
                 )
             )
@@ -112,6 +217,7 @@ object LocalSandboxBuilder {
                 position = Vec3(108f, 128f, 21.8f),
                 scale = Vec3(22f, 4.2f, 0.35f),
                 color = ColorRgba(0.24f, 0.72f, 0.92f, 0.56f),
+                defaultMaterial = FaceMaterialParams(shininess = 3, roughnessFactor = 0.08f, metallicFactor = 0.12f),
                 isPhantom = false
             )
         )
@@ -128,6 +234,34 @@ object LocalSandboxBuilder {
                 scale = Vec3(2.8f, 0.9f, 0.75f),
                 color = ColorRgba(0.55f, 0.36f, 0.22f, 1f),
                 isScripted = true
+            )
+        )
+
+        // Independent Rigged Animesh Companion (`AnimatedObject` + glTF 2.0 PBR metallic-roughness)
+        objs.add(
+            SceneObject(
+                localId = nextId++,
+                uuid = UUID.fromString("44444444-4444-4444-8444-444444444444"),
+                name = "Animesh Plaza Sentinel",
+                description = "Independent AnimatedObject (Animesh) pseudo-avatar with glTF 2.0 PBR metallic-roughness shading",
+                shape = PrimShape.CYLINDER,
+                position = Vec3(132.5f, 125.5f, groundZ(132.5f, 125.5f, 0.92f)),
+                rotation = Quat.fromYaw(2.45f),
+                scale = Vec3(0.62f, 0.48f, 1.84f),
+                color = ColorRgba(0.82f, 0.88f, 0.96f, 1f),
+                defaultMaterial = FaceMaterialParams(
+                    shininess = 3,
+                    metallicFactor = 0.84f,
+                    roughnessFactor = 0.20f,
+                    emissiveColor = Vec3(0.06f, 0.24f, 0.34f),
+                    doubleSided = false,
+                    hasGltfMaterial = true
+                ),
+                isAnimesh = true,
+                activeAnimationIds = listOf(AvatarAnimationCatalog.ANIM_AGENT_DANCE1),
+                animState = AvatarAnimState.DANCE,
+                isScripted = true,
+                isTouchable = true
             )
         )
 
@@ -152,7 +286,22 @@ object LocalSandboxBuilder {
                 position = Vec3(156f, 150f, groundZ(156f, 150f, 14.8f)),
                 scale = Vec3(2.6f, 2.6f, 2.6f),
                 color = ColorRgba(1.0f, 0.68f, 0.14f, 1f),
+                defaultMaterial = FaceMaterialParams(shininess = 3, glow = 0.75f, fullbright = true),
                 isFullbright = true,
+                isScripted = true
+            )
+        )
+        objs.add(
+            SceneObject(
+                localId = nextId++,
+                uuid = SANDBOX_RLV_CHAIR_UUID,
+                name = "RLVa Restraint Chair",
+                description = "Scripted RLVa demo seat (@sit=force / @unsit=n / @getsitid)",
+                shape = PrimShape.BOX,
+                position = Vec3(125f, 124f, groundZ(125f, 124f, 0.55f)),
+                rotation = Quat.fromYaw(1.1f),
+                scale = Vec3(1.1f, 1.1f, 1.1f),
+                color = ColorRgba(0.38f, 0.20f, 0.48f, 1f),
                 isScripted = true
             )
         )
@@ -244,6 +393,8 @@ object LocalSandboxBuilder {
                 legacyName = "Greeter Resident",
                 position = Vec3(134f, 130f, guideZ),
                 yaw = -2.35f,
+                animState = AvatarAnimState.STAND,
+                isTyping = true,
                 shirtColor = ColorRgba(0.96f, 0.62f, 0.08f, 1f),
                 wearableCount = 8,
                 visualParamsCount = 218,
@@ -260,6 +411,7 @@ object LocalSandboxBuilder {
                 legacyName = "SkyPatrol Resident",
                 position = Vec3(119f, 133f, pilotZ),
                 yaw = -0.6f,
+                animState = AvatarAnimState.FLY,
                 isFlying = true,
                 shirtColor = ColorRgba(0.08f, 0.76f, 0.56f, 1f),
                 heightMeters = 1.94f,

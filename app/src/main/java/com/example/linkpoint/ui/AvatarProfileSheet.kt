@@ -23,10 +23,16 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Block
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.CenterFocusStrong
 import androidx.compose.material.icons.filled.ChatBubbleOutline
 import androidx.compose.material.icons.filled.Checkroom
+import androidx.compose.material.icons.filled.Explore
+import androidx.compose.material.icons.filled.HowToReg
+import androidx.compose.material.icons.filled.Payments
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.Refresh
 import com.example.linkpoint.management.MuteType
 import androidx.compose.material3.Icon
@@ -35,6 +41,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -53,6 +60,7 @@ import com.example.linkpoint.designsystem.LinkpointFloaterHeader
 import com.example.linkpoint.designsystem.LinkpointStatusChip
 import com.example.linkpoint.designsystem.LocalLinkpointDesign
 import com.example.linkpoint.protocol.SlBinaryParsers
+import com.example.linkpoint.rlv.RlvConstants
 import com.example.linkpoint.scene.AvatarEntity
 import com.example.linkpoint.store.ViewerState
 
@@ -65,6 +73,7 @@ fun AvatarProfileSheetContent(
 ) {
     val tokens = LocalLinkpointDesign.current
     var activeTab by remember(avatar.agentId) { mutableIntStateOf(0) } // 0 = Profile, 1 = Appearance & Meshes
+    var showPayDialog by remember(avatar.agentId) { mutableStateOf(false) }
 
     val portraitBitmap = remember(avatar.profileImageId, state.textureRevision) {
         client.getCachedTextureBitmap(avatar.profileImageId)
@@ -73,6 +82,15 @@ fun AvatarProfileSheetContent(
     val distMeters = remember(avatar.position, state.avatarPosition) {
         avatar.position.distanceTo(state.avatarPosition)
     }
+    val isFriend = remember(avatar.agentId, state.friends) {
+        state.friends.any { it.agentId == avatar.agentId }
+    }
+    val isMuted = remember(avatar.agentId, state.mutedAgentIds) {
+        avatar.agentId in state.mutedAgentIds
+    }
+
+    val hideName = state.rlvSnapshot.showNamesRestricted && !avatar.isSelf
+    val shownDisplayName = if (hideName) RlvConstants.REDACTED_TEXT else avatar.displayName
 
     Column(
         modifier = Modifier
@@ -80,15 +98,15 @@ fun AvatarProfileSheetContent(
             .testTag("avatar_profile_sheet")
     ) {
         LinkpointFloaterHeader(
-            title = avatar.displayName,
+            title = shownDisplayName,
             subtitle = buildString {
-                if (avatar.legacyName.isNotBlank() && !avatar.legacyName.equals(avatar.displayName, ignoreCase = true)) {
+                if (!hideName && avatar.legacyName.isNotBlank() && !avatar.legacyName.equals(avatar.displayName, ignoreCase = true)) {
                     append(avatar.legacyName)
                     append(" • ")
                 }
                 if (avatar.isSelf) append("You")
                 else append("${"%.1f".format(distMeters)}m away")
-                if (avatar.bornOn.isNotBlank()) append(" • Born ${avatar.bornOn}")
+                if (!hideName && avatar.bornOn.isNotBlank()) append(" • Born ${avatar.bornOn}")
             },
             lcarsCode = "07-BIO",
             onClose = onClose
@@ -113,19 +131,23 @@ fun AvatarProfileSheetContent(
                     .border(1.dp, tokens.accentPrimary.copy(alpha = 0.55f), RoundedCornerShape(tokens.buttonRadius.coerceAtMost(12.dp))),
                 contentAlignment = Alignment.Center
             ) {
-                if (portraitBitmap != null && !portraitBitmap.isRecycled) {
+                if (portraitBitmap != null && !portraitBitmap.isRecycled && !hideName) {
                     Image(
                         bitmap = portraitBitmap.asImageBitmap(),
-                        contentDescription = "${avatar.displayName} profile picture",
+                        contentDescription = "$shownDisplayName profile picture",
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
                     )
                 } else {
-                    val initials = avatar.displayName.split(" ")
-                        .filter { it.isNotBlank() }
-                        .take(2)
-                        .joinToString("") { it.first().uppercase() }
-                        .ifBlank { "?" }
+                    val initials = if (hideName) {
+                        "?"
+                    } else {
+                        avatar.displayName.split(" ")
+                            .filter { it.isNotBlank() }
+                            .take(2)
+                            .joinToString("") { it.first().uppercase() }
+                            .ifBlank { "?" }
+                    }
                     Text(
                         text = initials,
                         style = MaterialTheme.typography.titleMedium.copy(
@@ -156,6 +178,12 @@ fun AvatarProfileSheetContent(
                     )
                     if (avatar.isFlying) {
                         LinkpointStatusChip(label = "FLY", color = tokens.accentSecondary)
+                    }
+                    if (!avatar.isSelf && isFriend) {
+                        LinkpointStatusChip(label = "FRIEND", color = tokens.statusOnline)
+                    }
+                    if (!avatar.isSelf && isMuted) {
+                        LinkpointStatusChip(label = "MUTED", color = tokens.statusWarning)
                     }
                 }
                 Text(
@@ -362,11 +390,13 @@ fun AvatarProfileSheetContent(
         val isMuted = state.worldManagement.muteList.any {
             it.muteId == avatar.agentId || it.name.equals(avatar.displayName, ignoreCase = true)
         }
+        // Action Buttons Rows
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             if (!avatar.isSelf) {
+        // Action Buttons Row
                 LinkpointActionButton(
                     text = "IM",
                     icon = Icons.Default.ChatBubbleOutline,
@@ -387,9 +417,20 @@ fun AvatarProfileSheetContent(
                     },
                     primary = false,
                     testTag = "avatar_profile_mute_button",
+                    text = "Pay L$",
+                    icon = Icons.Default.Payments,
+                    onClick = { showPayDialog = true },
+                    testTag = "avatar_profile_pay_button",
                     modifier = Modifier.weight(1f)
                 )
             }
+            Spacer(Modifier.height(6.dp))
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
             LinkpointActionButton(
                 text = "Focus",
                 icon = Icons.Default.CenterFocusStrong,
@@ -406,6 +447,49 @@ fun AvatarProfileSheetContent(
                 testTag = "avatar_profile_refresh_button",
                 modifier = Modifier.weight(1f)
             )
+        }
+
+        if (!avatar.isSelf) {
+            Spacer(Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                LinkpointActionButton(
+                    text = if (isFriend) "Friends" else "Add Friend",
+                    icon = if (isFriend) Icons.Default.HowToReg else Icons.Default.PersonAdd,
+                    onClick = { client.offerFriendship(avatar.agentId, avatar.displayName) },
+                    primary = false,
+                    enabled = !isFriend,
+                    testTag = "avatar_profile_add_friend_button",
+                    modifier = Modifier.weight(1f)
+                )
+                LinkpointActionButton(
+                    text = "Offer Teleport",
+                    icon = Icons.Default.Explore,
+                    onClick = { client.offerTeleport(avatar.agentId, avatar.displayName) },
+                    primary = false,
+                    testTag = "avatar_profile_offer_teleport_button",
+                    modifier = Modifier.weight(1.1f)
+                )
+                LinkpointActionButton(
+                    text = if (isMuted) "Unmute" else "Mute",
+                    icon = if (isMuted) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeOff,
+                    onClick = { client.toggleMuteAvatar(avatar.agentId, avatar.displayName) },
+                    primary = false,
+                    testTag = "avatar_profile_mute_button",
+                    modifier = Modifier.weight(0.9f)
+                )
+            },
+        if (showPayDialog && !avatar.isSelf) {
+            QuickPayModal(
+                recipientName = avatar.displayName,
+                isObjectPayment = false,
+                currentBalance = state.lindenBalance,
+                client = client,
+                onConfirmPayment = { amount, note ->
+                    client.payAvatar(avatar.agentId, avatar.displayName, amount, note)
+                onDismiss = { showPayDialog = false }
         }
     }
 }

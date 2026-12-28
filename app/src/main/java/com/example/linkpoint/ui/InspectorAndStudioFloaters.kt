@@ -75,6 +75,7 @@ import com.example.linkpoint.scene.AvatarHudSlotState
 import com.example.linkpoint.scene.EnvironmentPreset
 import com.example.linkpoint.scene.HudAttachmentPoint
 import com.example.linkpoint.store.ViewerState
+import com.example.linkpoint.ui.floaters.RlvStatusPanel
 
 @Composable
 fun ObjectInspectorContent(
@@ -85,6 +86,7 @@ fun ObjectInspectorContent(
     val tokens = LocalLinkpointDesign.current
     val clipboard = LocalClipboardManager.current
     val obj = state.selectedObject
+    var showPayDialog by remember(obj?.uuid) { mutableStateOf(false) }
 
     Column(modifier = Modifier.fillMaxWidth()) {
         LinkpointFloaterHeader(
@@ -274,6 +276,45 @@ fun ObjectInspectorContent(
                 }
             }
         }
+                text = "UUID: ${obj.uuid}",
+                style = MaterialTheme.typography.labelSmall.copy(fontFamily = tokens.monoFont, color = tokens.textMuted)
+                text = "POS: <${"%.2f".format(obj.position.x)}, ${"%.2f".format(obj.position.y)}, ${"%.2f".format(obj.position.z)}>  •  SIZE: <${"%.2f".format(obj.scale.x)}, ${"%.2f".format(obj.scale.y)}, ${"%.2f".format(obj.scale.z)}>",
+                style = MaterialTheme.typography.labelSmall.copy(fontFamily = tokens.monoFont, color = tokens.accentSecondary)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (obj.isScripted) LinkpointStatusChip("Scripted", tokens.accentTertiary)
+                if (obj.isFullbright) LinkpointStatusChip("Fullbright", tokens.accentPrimary)
+                if (obj.isPhantom) LinkpointStatusChip("Phantom", tokens.textSecondary)
+                if (obj.isHudAttachment) LinkpointStatusChip("HUD Slot ${obj.attachmentPoint}", tokens.statusOnline)
+                if (state.rlvSnapshot.editRestricted) LinkpointStatusChip("RLVa @edit=n", tokens.statusWarning)
+        Spacer(Modifier.height(10.dp))
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                text = "Touch",
+                icon = Icons.Default.TouchApp,
+                onClick = client::touchSelectedObject,
+                testTag = "inspector_touch_button",
+                modifier = Modifier.weight(1f)
+                text = when {
+                    state.isSitting && state.rlvSnapshot.unsitRestricted -> "Stand (Locked)"
+                    state.isSitting -> "Stand"
+                    else -> "Sit"
+                onClick = { showPayDialog = true },
+                primary = false,
+                testTag = "inspector_pay_button",
+        Spacer(Modifier.height(6.dp))
+                text = if (state.isSitting) "Stand" else "Sit",
+                icon = Icons.Default.Chair,
+                onClick = client::toggleSitOnSelected,
+                text = "Focus",
+                icon = Icons.Default.CenterFocusStrong,
+                onClick = { client.focusCameraOn(obj.position) },
+        if (showPayDialog) {
+            QuickPayModal(
+                recipientName = obj.name,
+                isObjectPayment = true,
+                currentBalance = state.lindenBalance,
+                client = client,
+                onConfirmPayment = { amount, note -> client.payObject(obj, amount, note) },
+                onDismiss = { showPayDialog = false }
     }
 }
 
@@ -457,6 +498,19 @@ fun LayoutDesignStudioContent(
             LinkpointStatusChip("Layouts & Kthemes", if (tab == 0) tokens.accentPrimary else tokens.textMuted, onClick = { tab = 0 })
             LinkpointStatusChip("Layout & Ergonomics", if (tab == 1) tokens.accentPrimary else tokens.textMuted, onClick = { tab = 1 })
             LinkpointStatusChip("Dock Tools & Sky", if (tab == 2) tokens.accentPrimary else tokens.textMuted, onClick = { tab = 2 })
+            LinkpointStatusChip("Theme", if (tab == 0) tokens.accentPrimary else tokens.textMuted, onClick = { tab = 0 })
+            LinkpointStatusChip("Layout", if (tab == 1) tokens.accentPrimary else tokens.textMuted, onClick = { tab = 1 })
+            LinkpointStatusChip("Dock & Sky", if (tab == 2) tokens.accentPrimary else tokens.textMuted, onClick = { tab = 2 })
+            LinkpointStatusChip(
+                label = if (state.rlvSnapshot.activeRuleCount > 0) "RLVa (${state.rlvSnapshot.activeRuleCount})" else "RLVa",
+                color = when {
+                    tab == 3 -> tokens.accentPrimary
+                    state.rlvSnapshot.activeRuleCount > 0 -> tokens.statusWarning
+                    else -> tokens.textMuted
+                },
+                onClick = { tab = 3 },
+                modifier = Modifier.testTag("studio_tab_rlva")
+            )
         }
 
         Column(
@@ -742,6 +796,9 @@ fun LayoutDesignStudioContent(
                     }
                 }
             }
+
+            3 -> {
+                RlvStatusPanel(state = state, client = client)
             }
         }
     }
