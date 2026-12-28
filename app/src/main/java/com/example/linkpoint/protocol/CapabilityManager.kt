@@ -34,9 +34,27 @@ data class CapsAttachmentTransform(
 )
 
 /**
+ * Per-region capability flags advertised by a Second Life or OpenSimulator region's
+ * `SimulatorFeatures` HTTP capability. Must be cleared and re-fetched on every region change.
+ */
+data class SimulatorFeatures(
+    val meshRezEnabled: Boolean = false,
+    val meshUploadEnabled: Boolean = false,
+    val physicsShapeTypes: Set<String> = emptySet(),
+    val pbrMaterialEnabled: Boolean = false,
+    val renderMaterialsEnabled: Boolean = false,
+    val voiceServerType: String = "",
+    val maxMaterialsPerTransaction: Int = 0,
+    val bakesOnMeshEnabled: Boolean = false,
+    val animatedObjectsAllowed: Boolean = false,
+    val regionSizeX: Int = 256,
+    val regionSizeY: Int = 256
+) {
+    val isWebRtcVoice: Boolean
+        get() = voiceServerType.equals("webrtc", ignoreCase = true)
+}
  * Request descriptor for creating an AISv3 symbolic link (`AT_LINK = 24` or `AT_LINK_FOLDER = 25`)
  * inside an inventory folder such as the `Current Outfit` (`COF`) folder via `InventoryAPIv3`.
- */
 data class AisLinkRequest(
     val linkedId: UUID,
     val assetType: SlAssetType = SlAssetType.LINK,
@@ -47,28 +65,39 @@ data class AisLinkRequest(
 
 /**
  * Result of an AISv3 (`InventoryAPIv3`) mutation (`CreateInventory`, `RemoveItem`, `SlamFolder`).
- */
 data class AisMutationResult(
     val success: Boolean,
     val createdLinks: List<FetchedInventoryLink> = emptyList(),
     val categoryVersions: Map<UUID, Int> = emptyMap(),
     val statusCode: Int = 0
-)
-
-/**
  * Result of synchronizing an outfit change through Agni AISv3 (`InventoryAPIv3` + `IncrementCOFVersion`)
  * or falling back to OpenSimulator LLUDP `AgentIsNowWearing` (`0xFFFF017F`).
- */
 data class OutfitCofSyncResult(
     val usedAis3Cof: Boolean,
     val usedUdpFallback: Boolean,
     val createdLinkItemId: UUID? = null,
     val removedLinkItemIds: List<UUID> = emptyList(),
     val updatedCofVersion: Int? = null
-)
 
 sealed class CapsEvent {
-    data class TeleportFinish(val simIp: String, val simPort: Int, val seedCap: String, val regionHandle: Long) : CapsEvent()
+    data class SimulatorFeaturesReceived(val features: SimulatorFeatures) : CapsEvent()
+    data class TeleportFinish(
+        val simIp: String,
+        val simPort: Int,
+        val seedCap: String,
+        val regionHandle: Long,
+        val locationId: Int = 0,
+        val teleportFlags: Int = 0
+    ) : CapsEvent()
+    data class CrossedRegion(
+        val simIp: String,
+        val simPort: Int,
+        val seedCap: String,
+        val regionHandle: Long,
+        val position: com.example.linkpoint.scene.Vec3? = null,
+        val lookAt: com.example.linkpoint.scene.Vec3? = null
+    ) : CapsEvent()
+    data class TeleportFailed(val reason: String) : CapsEvent()
     data class ParcelProperties(val parcelName: String, val parcelDesc: String) : CapsEvent()
     data class ScriptDialog(val objectName: String, val message: String, val buttons: List<String>, val channel: Int) : CapsEvent()
     data class AttachmentsUpdated(val updates: List<CapsAttachmentTransform>) : CapsEvent()
@@ -93,6 +122,15 @@ data class CapsNegotiationResult(
     val errorMessage: String? = null,
     val attemptsUsed: Int = 1,
     val diagnostics: List<String> = emptyList()
+)
+
+data class FetchedInventoryItem(
+    val itemId: UUID,
+    val parentId: UUID,
+    val name: String,
+    val assetType: Int,
+    val description: String,
+    val assetId: UUID? = null
 )
 
 /**
@@ -123,18 +161,24 @@ class CapabilityManager(
     private val capabilities = ConcurrentHashMap<String, String>()
     private var eventQueueJob: Job? = null
     @Volatile private var lastSeedUrl: String = ""
+    @Volatile private var _simulatorFeatures: SimulatorFeatures? = null
+
+    val simulatorFeatures: SimulatorFeatures?
+        get() = _simulatorFeatures
 
     companion object {
         private val LLSD_XML_MEDIA = "application/llsd+xml; charset=utf-8".toMediaType()
+        val REQUESTED_CAPS = listOf(
 
         const val CAP_INVENTORY_API_V3 = "InventoryAPIv3"
         const val CAP_LIBRARY_API_V3 = "LibraryAPIv3"
         const val CAP_FETCH_LIB_2 = "FetchLib2"
         const val CAP_FETCH_LIB_DESCENDENTS_2 = "FetchLibDescendents2"
         const val CAP_INCREMENT_COF_VERSION = "IncrementCOFVersion"
-
         val REQUESTED_CAPS: List<String> = listOf(
             "EventQueueGet",
+            "SimulatorFeatures",
+            "RenderMaterials",
             "FetchInventoryDescendents2",
             "FetchInventory2",
             CAP_FETCH_LIB_2,
@@ -158,9 +202,99 @@ class CapabilityManager(
         )
 
         /**
+         * Parses a Second Life / OpenSimulator `SimulatorFeatures` LLSD map into typed
+         * per-region capability flags (`MeshRezEnabled`, `PhysicsShapeTypes`,
+         * `PBRMaterialEnabled` / `RenderMaterials`, `VoiceServerType`, `MaxMaterialsPerTransaction`).
+         */
+        fun parseSimulatorFeatures(
+            body: LlsdValue,
+            negotiatedCapabilities: Map<String, String> = emptyMap()
+        ): SimulatorFeatures? {
+            if (body !is LlsdValue.MapVal) return null
+
+            val meshRez = firstDefined(body, "MeshRezEnabled", "mesh_rez_enabled")?.asBool(false) ?: false
+            val meshUpload = firstDefined(body, "MeshUploadEnabled", "mesh_upload_enabled")?.asBool(false) ?: false
+
+            val physNode = firstDefined(body, "PhysicsShapeTypes", "physics_shape_types") ?: LlsdValue.Undef
+            val physicsShapes: Set<String> = when (physNode) {
+                is LlsdValue.MapVal -> physNode.entries
+                    .filter { (_, v) -> v.asBool(false) }
+                    .keys
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                    .toSet()
+                is LlsdValue.ArrayVal -> physNode.items
+                    .map { it.asString().trim() }
+                    .filter { it.isNotEmpty() }
+                    .toSet()
+                is LlsdValue.Bool -> if (physNode.value) setOf("prim", "convex", "none") else emptySet()
+                is LlsdValue.Str -> physNode.value
+                    .split(',')
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                    .toSet()
+                else -> emptySet()
+            }
+
+            val pbrEnabled = firstDefined(
+                body,
+                "PBRMaterialEnabled",
+                "PBRMaterialsEnabled",
+                "pbr_materials",
+                "ModifyMaterialEnabled"
+            )?.asBool(false) ?: false
+
+            val renderMatNode = firstDefined(body, "RenderMaterials", "RenderMaterialsCapability") ?: LlsdValue.Undef
+            val renderMatFlag = when (renderMatNode) {
+                is LlsdValue.Bool -> renderMatNode.value
+                is LlsdValue.IntVal -> renderMatNode.value > 0
+                is LlsdValue.LongVal -> renderMatNode.value > 0L
+                is LlsdValue.Real -> renderMatNode.value > 0.0
+                is LlsdValue.MapVal -> renderMatNode.entries.isNotEmpty()
+                is LlsdValue.Str -> renderMatNode.asBool(false) || (renderMatNode.value.trim().toDoubleOrNull() ?: 0.0) > 0.0
+                else -> false
+            }
+            val renderMaterialsEnabled = renderMatFlag || pbrEnabled || negotiatedCapabilities.containsKey("RenderMaterials")
+
+            val voiceType = firstString(body, "VoiceServerType", "voice_server_type", "voice-server-type").orEmpty()
+
+            val maxMatDirect = firstDefined(body, "MaxMaterialsPerTransaction", "max_materials_per_transaction")
+                ?: (body["RenderMaterials"] as? LlsdValue.MapVal)?.get("MaxMaterialsPerTransaction")?.takeIf { it !is LlsdValue.Undef }
+            val maxMaterialsPerTx = (maxMatDirect?.asInt(0) ?: 0).coerceAtLeast(0)
+
+            val bomEnabled = firstDefined(body, "BakesOnMeshEnabled", "bakes_on_mesh_enabled")?.asBool(false) ?: false
+            val animNode = body["AnimatedObjects"]
+            val animAllowed = when (animNode) {
+                is LlsdValue.MapVal -> animNode["AllowedAnimatedObjects"].asBool(false)
+                else -> animNode.asBool(false)
+            }
+            val sizeX = (firstDefined(body, "RegionSizeX")?.asInt(256) ?: 256).coerceIn(256, 4096)
+            val sizeY = (firstDefined(body, "RegionSizeY")?.asInt(256) ?: 256).coerceIn(256, 4096)
+
+            return SimulatorFeatures(
+                meshRezEnabled = meshRez,
+                meshUploadEnabled = meshUpload,
+                physicsShapeTypes = physicsShapes,
+                pbrMaterialEnabled = pbrEnabled,
+                renderMaterialsEnabled = renderMaterialsEnabled,
+                voiceServerType = voiceType,
+                maxMaterialsPerTransaction = maxMaterialsPerTx,
+                bakesOnMeshEnabled = bomEnabled,
+                animatedObjectsAllowed = animAllowed,
+                regionSizeX = sizeX,
+                regionSizeY = sizeY
+            )
+        }
+
+        private fun firstDefined(node: LlsdValue, vararg keys: String): LlsdValue? {
+            for (k in keys) {
+                val v = node[k]
+                if (v !is LlsdValue.Undef) return v
+            }
+            return null
+        }
          * Formats the canonical COF clothing layer order description string (`@<type><index>`, e.g. `@800`)
          * matching `build_order_string` in `indra/newview/llappearancemgr.cpp`.
-         */
         fun buildCofOrderDescription(wearableTypeCode: Int, layerIndex: Int = 0): String =
             "@%d%02d".format(wearableTypeCode.coerceAtLeast(0), layerIndex.coerceIn(0, 99))
 
@@ -290,28 +424,34 @@ class CapabilityManager(
         }
     }
 
+    /**
+     * Clears all cached region capability URLs, resets cached `SimulatorFeatures`,
+     * and cancels any active `EventQueueGet` poll before region re-seeding
+     * (`TeleportFinish` / `CrossedRegion`) or session shutdown.
+     */
+    fun clearRegionCapabilities() {
+        eventQueueJob?.cancel()
+        eventQueueJob = null
+        capabilities.clear()
+        _simulatorFeatures = null
+    }
+
     /** Populates capability URLs directly (used on region handoff or isolated protocol tests). */
     fun configureCapabilities(caps: Map<String, String>) {
-        capabilities.clear()
         caps.forEach { (name, url) ->
             if (url.isNotBlank()) {
                 capabilities[name] = url.trim().trimEnd('/')
             }
         }
-    }
-
     fun hasAis3Support(): Boolean = !capabilities[CAP_INVENTORY_API_V3].isNullOrBlank()
-
     fun hasLibraryAis3Support(): Boolean = !capabilities[CAP_LIBRARY_API_V3].isNullOrBlank()
-
     fun hasCofVersionSupport(): Boolean = !capabilities[CAP_INCREMENT_COF_VERSION].isNullOrBlank()
-
     suspend fun requestSeedCapabilities(
         seedUrl: String,
         retryPolicy: RetryPolicy = RetryPolicy(maxAttempts = 2, initialDelayMs = 800L, maxDelayMs = 2500L),
         onAttemptStatus: suspend (attempt: Int, maxAttempts: Int, detail: String) -> Unit = { _, _, _ -> }
     ): CapsNegotiationResult = withContext(Dispatchers.IO) {
-        capabilities.clear()
+        clearRegionCapabilities()
         lastSeedUrl = seedUrl.trim()
         val diagnostics = mutableListOf<String>()
 
@@ -614,19 +754,87 @@ class CapabilityManager(
         }
     }
 
+    internal fun dispatchCapsEventForTesting(message: String, body: LlsdValue) {
+        dispatchCapsEvent(message, body)
+    }
+
+    private fun extractSimIp(node: LlsdValue): String {
+        val raw = node["SimIP"].takeIf { it !is LlsdValue.Undef } ?: node["sim_ip"]
+        val ipBytes = (raw as? LlsdValue.Binary)?.bytes
+        return when {
+            ipBytes != null && ipBytes.size == 4 ->
+                ipBytes.joinToString(".") { (it.toInt() and 0xFF).toString() }
+            raw !is LlsdValue.Undef -> raw.asString().trim()
+            else -> ""
+        }
+    }
+
+    private fun extractRegionHandle(node: LlsdValue): Long {
+        val handleVal = node["RegionHandle"].takeIf { it !is LlsdValue.Undef } ?: node["region_handle"]
+        return handleVal.asLong(0L)
+    }
+
     private fun dispatchCapsEvent(message: String, body: LlsdValue) {
         when (message) {
             "TeleportFinish" -> {
-                val info = body["Info"].asList().firstOrNull() ?: return
-                val seed = info["SeedCapability"].asString()
+                val info = body["Info"].asList().firstOrNull()
+                    ?: body["Info"].takeIf { it is LlsdValue.MapVal }
+                    ?: body.takeIf { it is LlsdValue.MapVal }
+                    ?: return
+                val seed = info["SeedCapability"].asString().trim()
                 val port = info["SimPort"].asInt(13000)
-                val ipBytes = (info["SimIP"] as? LlsdValue.Binary)?.bytes
-                val ip = if (ipBytes != null && ipBytes.size == 4) {
-                    ipBytes.joinToString(".") { (it.toInt() and 0xFF).toString() }
-                } else ""
-                if (ip.isNotBlank() && seed.isNotBlank()) {
-                    _capsEvents.tryEmit(CapsEvent.TeleportFinish(ip, port, seed, 0L))
+                val ip = extractSimIp(info)
+                val regionHandle = extractRegionHandle(info)
+                val locationId = info["LocationID"].asInt(0)
+                val teleportFlags = info["TeleportFlags"].asInt(0)
+                if (ip.isNotBlank() && port in 1..65535) {
+                    _capsEvents.tryEmit(
+                        CapsEvent.TeleportFinish(
+                            simIp = ip,
+                            simPort = port,
+                            seedCap = seed,
+                            regionHandle = regionHandle,
+                            locationId = locationId,
+                            teleportFlags = teleportFlags
+                        )
+                    )
                 }
+            }
+            "CrossedRegion" -> {
+                val regionData = body["RegionData"].asList().firstOrNull()
+                    ?: body["RegionData"].takeIf { it is LlsdValue.MapVal }
+                    ?: body.takeIf { it is LlsdValue.MapVal }
+                    ?: return
+                val info = body["Info"].asList().firstOrNull()
+                    ?: body["Info"].takeIf { it is LlsdValue.MapVal }
+                    ?: LlsdValue.Undef
+                val seed = regionData["SeedCapability"].asString().trim()
+                val port = regionData["SimPort"].asInt(13000)
+                val ip = extractSimIp(regionData)
+                val regionHandle = extractRegionHandle(regionData)
+                val position = info["Position"].asVec3OrNull()
+                val lookAt = info["LookAt"].asVec3OrNull()
+                if (ip.isNotBlank() && port in 1..65535) {
+                    _capsEvents.tryEmit(
+                        CapsEvent.CrossedRegion(
+                            simIp = ip,
+                            simPort = port,
+                            seedCap = seed,
+                            regionHandle = regionHandle,
+                            position = position,
+                            lookAt = lookAt
+                        )
+                    )
+                }
+            }
+            "TeleportFailed" -> {
+                val info = body["Info"].asList().firstOrNull()
+                    ?: body["Info"].takeIf { it is LlsdValue.MapVal }
+                    ?: body
+                val alertMsg = body["AlertInfo"].asList().firstOrNull()?.get("Message")?.asString().orEmpty()
+                val reason = info["Reason"].asString().trim()
+                    .ifBlank { alertMsg.trim().ifBlank { "Teleport failed" } }
+                _capsEvents.tryEmit(CapsEvent.TeleportFailed(reason))
             }
             "ParcelProperties" -> {
                 val parcelData = body["ParcelData"].asList().firstOrNull() ?: return
@@ -712,6 +920,40 @@ class CapabilityManager(
             fetchDescendentsViaCap(descUrl, "FetchInventoryDescendents2", folderId, ownerId)
         }
 
+            var lastError: ClassifiedNetworkError? = null
+            for (attempt in 1..2) {
+                val req = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", XmlRpcLoginClient.VIEWER_USER_AGENT)
+                    .post(xmlPayload.toRequestBody(LLSD_XML_MEDIA))
+                    .build()
+                try {
+                    httpClient.newCall(req).execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            val items = mutableListOf<FetchedInventoryItem>()
+                            val parsed = LlsdCodec.parseXml(resp.body?.string().orEmpty())
+                            parsed["folders"].asList().forEach { folder ->
+                                folder["items"].asList().forEach { item ->
+                                    val id = (item["item_id"] as? LlsdValue.Uuid)?.value ?: return@forEach
+                                    items.add(
+                                        FetchedInventoryItem(
+                                            itemId = id,
+                                            parentId = folderId,
+                                            name = item["name"].asString("Unnamed Item"),
+                                            assetType = item["type"].asInt(0),
+                                            description = item["desc"].asString(),
+                                            assetId = item["asset_id"].asUuidOrNull()
+                                        )
+                                    )
+                                }
+                            }
+                            return@withContext items
+                        }
+                        lastError = NetworkResilience.classifyHttpStatus(
+                            ProtocolLayer.CAPS_SEED,
+                            resp.code,
+                            "FetchInventoryDescendents2"
+                        )
     /**
      * Fetches Second Life Library folder contents via `LibraryAPIv3` when available, falling back
      * to `FetchLibDescendents2` (`POST` LLSD).
@@ -740,14 +982,11 @@ class CapabilityManager(
                 if (!resp.isSuccessful) return FetchedInventoryContents()
                 val parsed = LlsdCodec.parseXml(resp.body?.string().orEmpty())
                 InventoryDescendentsParser.parse(parsed, folderId)
-            }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
             FetchedInventoryContents()
-        }
     }
-
     private suspend fun fetchDescendentsViaCap(
         url: String,
         capName: String,
@@ -765,7 +1004,6 @@ class CapabilityManager(
         )
         val payload = LlsdValue.MapVal(mapOf("folders" to LlsdValue.ArrayVal(listOf(folderReq))))
         val xmlPayload = LlsdCodec.toXml(payload)
-
         var lastError: ClassifiedNetworkError? = null
         for (attempt in 1..2) {
             val req = Request.Builder()
@@ -1113,11 +1351,59 @@ class CapabilityManager(
         return LlsdValue.MapVal(mapOf("links" to LlsdValue.ArrayVal(arrayItems)))
     }
 
+    /**
+     * Queries the current region's negotiated `SimulatorFeatures` HTTP capability via GET,
+     * parses key region capability flags (`MeshRezEnabled`, `PhysicsShapeTypes`,
+     * `PBRMaterialEnabled` / `RenderMaterials`, `VoiceServerType`, `MaxMaterialsPerTransaction`),
+     * caches the per-region snapshot, and emits [CapsEvent.SimulatorFeaturesReceived].
+     */
+    suspend fun fetchSimulatorFeatures(): SimulatorFeatures? = withContext(Dispatchers.IO) {
+        val url = capabilities["SimulatorFeatures"] ?: return@withContext null
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", XmlRpcLoginClient.VIEWER_USER_AGENT)
+            .header("Accept", "application/llsd+xml, application/llsd+binary, text/xml")
+            .get()
+            .build()
+        try {
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@withContext null
+                val contentType = resp.header("Content-Type").orEmpty().lowercase()
+                val rawBytes = resp.body?.bytes() ?: return@withContext null
+                if (rawBytes.isEmpty()) return@withContext null
+
+                val parsed = if (contentType.contains("llsd+binary") ||
+                    (rawBytes.size >= 18 && String(rawBytes, 0, 18, Charsets.US_ASCII).startsWith("<? llsd/binary ?>"))
+                ) {
+                    LlsdCodec.parseBinary(rawBytes)
+                } else {
+                    LlsdCodec.parseXml(String(rawBytes, Charsets.UTF_8))
+                }
+
+                val features = parseSimulatorFeatures(parsed, capabilities.toMap()) ?: return@withContext null
+                _simulatorFeatures = features
+                ProtocolAuditLogger.logInfo(
+                    "[CAPS IN] SimulatorFeatures -> meshRez=${features.meshRezEnabled}, " +
+                        "physics=${features.physicsShapeTypes}, pbr=${features.pbrMaterialEnabled}, " +
+                        "renderMat=${features.renderMaterialsEnabled}, voice=${features.voiceServerType.ifBlank { "default" }}, " +
+                        "maxMatTx=${features.maxMaterialsPerTransaction}"
+                )
+                _capsEvents.tryEmit(CapsEvent.SimulatorFeaturesReceived(features))
+                features
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     fun getCapabilityUrl(name: String): String? = capabilities[name]
 
+    fun snapshotCapabilities(): Map<String, String> = capabilities.toMap()
+
     fun shutdown() {
-        eventQueueJob?.cancel()
-        capabilities.clear()
+        clearRegionCapabilities()
         lastSeedUrl = ""
     }
 }

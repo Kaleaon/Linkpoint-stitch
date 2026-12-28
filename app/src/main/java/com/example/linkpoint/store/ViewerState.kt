@@ -9,8 +9,10 @@ import com.example.linkpoint.designsystem.PersonalDesignState
 import com.example.linkpoint.designsystem.TelemetryPosition
 import com.example.linkpoint.protocol.AssetStreamStats
 import com.example.linkpoint.protocol.ConnectionHealthSnapshot
+import com.example.linkpoint.protocol.LludpPackets.NeighborSimulatorEndpoint
 import com.example.linkpoint.protocol.NetworkDiagnosticReport
 import com.example.linkpoint.protocol.NetworkErrorCategory
+import com.example.linkpoint.protocol.SimulatorFeatures
 import com.example.linkpoint.protocol.SlAssetType
 import com.example.linkpoint.protocol.SlFolderType
 import com.example.linkpoint.protocol.SlInventoryType
@@ -124,34 +126,23 @@ data class InventoryEntry(
 
     /** Strictly the inventory `item_id` when [isFolder] is false; never conflated with [folderId] or [assetId]. */
     val itemId: UUID? get() = if (!isFolder) id else null
-
     val slAssetType: SlAssetType
         get() = if (isFolder) SlAssetType.CATEGORY else SlAssetType.fromCode(assetType)
-
     val slInventoryType: SlInventoryType
         get() = if (isFolder) SlInventoryType.CATEGORY else SlInventoryType.fromCode(invType)
-
     val slFolderType: SlFolderType
         get() = SlFolderType.fromCode(if (folderType != -1) folderType else assetType)
 }
-
 data class NotecardViewerState(
     val itemId: UUID,
     val assetId: UUID?,
     val title: String,
-    val description: String = "",
     val body: String = "",
     val isLoading: Boolean = false,
     val error: String? = null
 )
-
 data class TexturePreviewState(
-    val itemId: UUID,
     val textureId: UUID?,
-    val title: String,
-    val description: String = "",
-    val isLoading: Boolean = false,
-    val error: String? = null
 )
 
 data class MapRegionTile(
@@ -217,6 +208,15 @@ data class ViewerState(
     val activeNotecard: NotecardViewerState? = null,
     val activeTexturePreview: TexturePreviewState? = null,
     val mapRegions: List<MapRegionTile> = emptyList(),
+    val simulatorFeatures: SimulatorFeatures? = null,
+    val neighborSimulators: Map<Long, NeighborSimulatorEndpoint> = emptyMap(),
+    val isTeleporting: Boolean = false,
+    val teleportStatusMessage: String? = null,
+    val mapTargetRegion: String = "",
+    val mapTargetX: Int = 128,
+    val mapTargetY: Int = 128,
+    val mapTargetZ: Int = 25,
+    val mapTargetRevision: Int = 0,
     val scriptDialog: ScriptDialogPrompt? = null,
     val toastMessage: String? = null
 )
