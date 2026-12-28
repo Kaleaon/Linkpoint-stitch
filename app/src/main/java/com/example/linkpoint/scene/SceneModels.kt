@@ -1,5 +1,12 @@
 package com.example.linkpoint.scene
 
+import com.example.linkpoint.render.BlendedJointPose
+import com.example.linkpoint.render.FlexibleParams
+import com.example.linkpoint.render.LightParams
+import com.example.linkpoint.render.PartDataConfig
+import com.example.linkpoint.render.PbrMaterialChannelTransforms
+import com.example.linkpoint.render.PlayingAvatarAnimation
+import com.example.linkpoint.render.SculptParams
 import java.util.UUID
 import kotlin.math.cos
 import kotlin.math.sin
@@ -34,6 +41,12 @@ data class Quat(val x: Float = 0f, val y: Float = 0f, val z: Float = 0f, val w: 
         z = w * o.z + x * o.y - y * o.x + z * o.w,
         w = w * o.w - x * o.x - y * o.y - z * o.z
     )
+
+    /**
+     * Second Life `LLQuaternion::operator*` row-vector multiplication (`other * this` in Hamilton order):
+     * applies rotation `this` first, followed by `other`.
+     */
+    fun multiplyLinden(other: Quat): Quat = other * this
 
     fun rotate(v: Vec3): Vec3 {
         val len = sqrt(x * x + y * y + z * z + w * w)
@@ -200,6 +213,72 @@ enum class PrimShape {
 }
 
 /**
+ * Second Life TextureEntry & glTF PBR alpha rendering modes.
+ */
+enum class MaterialAlphaMode(val code: Int) {
+    NONE(0),
+    BLEND(1),
+    MASK(2),
+    EMISSIVE(3);
+
+    companion object {
+        fun fromCode(code: Int): MaterialAlphaMode = entries.firstOrNull { it.code == code } ?: BLEND
+    }
+}
+
+/**
+ * Per-face / default Second Life legacy Blinn-Phong + glTF `RenderMaterials` PBR shading channels.
+ */
+data class FaceMaterialParams(
+    val shininess: Int = 0, // 0 = None, 1 = Low, 2 = Medium, 3 = High
+    val bumpiness: Int = 0, // 0..31 procedural/normal bump index
+    val fullbright: Boolean = false,
+    val glow: Float = 0f, // 0..1 emissive intensity
+    val alphaMode: MaterialAlphaMode = MaterialAlphaMode.BLEND,
+    val alphaCutoff: Float = 0f,
+    val metallicFactor: Float? = null,
+    val roughnessFactor: Float? = null,
+    val emissiveColor: Vec3 = Vec3(0f, 0f, 0f),
+    val baseColorFactor: ColorRgba? = null,
+    val doubleSided: Boolean = false,
+    val hasGltfMaterial: Boolean = false,
+    val baseColorTextureId: UUID? = null,
+    val metallicRoughnessTextureId: UUID? = null,
+    val normalTextureId: UUID? = null,
+    val emissiveTextureId: UUID? = null,
+    val occlusionTextureId: UUID? = null,
+    val normalScale: Float = 1.0f,
+    val occlusionStrength: Float = 1.0f,
+    val materialId: UUID? = null,
+    val renderMaterialId: UUID? = null
+) {
+    val effectiveMetallic: Float
+        get() = metallicFactor?.coerceIn(0f, 1f) ?: when (shininess.coerceIn(0, 3)) {
+            1 -> 0.14f
+            2 -> 0.42f
+            3 -> 0.78f
+            else -> 0.02f
+        }
+
+    val effectiveRoughness: Float
+        get() = roughnessFactor?.coerceIn(0.04f, 1f) ?: when (shininess.coerceIn(0, 3)) {
+            1 -> 0.54f
+            2 -> 0.28f
+            3 -> 0.10f
+            else -> 0.86f
+        }
+
+    val effectiveBumpStrength: Float
+        get() = if (bumpiness <= 0) 0f else (0.18f + (bumpiness.coerceIn(1, 31) / 31f) * 0.82f)
+
+    val effectiveGlow: Float
+        get() = maxOf(
+            glow.coerceIn(0f, 1f),
+            maxOf(emissiveColor.x, emissiveColor.y, emissiveColor.z).coerceIn(0f, 1f)
+        )
+}
+
+/**
  * Canonical Second Life / OpenSimulator HUD attachment point IDs (31..38).
  */
 enum class HudAttachmentPoint(
@@ -256,6 +335,9 @@ data class SceneObject(
     val defaultTextureId: UUID? = null,
     val faceTextures: Map<Int, UUID> = emptyMap(),
     val faceColors: Map<Int, ColorRgba> = emptyMap(),
+    val defaultMaterial: FaceMaterialParams = FaceMaterialParams(),
+    val faceMaterials: Map<Int, FaceMaterialParams> = emptyMap(),
+    val renderMaterialIds: Map<Int, UUID> = emptyMap(),
     val isFullbright: Boolean = false,
     val glow: Float = 0f,
     val isScripted: Boolean = false,
@@ -264,16 +346,139 @@ data class SceneObject(
     val isPhantom: Boolean = false,
     val isTemporary: Boolean = false,
     val castsShadows: Boolean = true,
+    val isAnimesh: Boolean = false,
+    val activeAnimationIds: List<UUID> = emptyList(),
+    val animState: AvatarAnimState = AvatarAnimState.STAND,
     val attachmentPoint: Int = 0, // 0 = world prim, 1..56 = body attachment, 31..38 = Avatar Attachment HUD
     val attachedAvatarId: UUID? = null,
     val isCapsTransform: Boolean = false,
     val parentAttachmentOffset: Vec3? = null,
     val parentAttachmentRotation: Quat? = null,
-    val hudButtons: List<HudFaceButton> = emptyList()
+    val hudButtons: List<HudFaceButton> = emptyList(),
+    val crc: Int = 0,
+    val updateFlags: Int = 0,
+    val itemId: UUID? = null,
+    val renderMaterialIds: Map<Int, UUID> = emptyMap(),
+    val partData: PartDataConfig? = null,
+    val flexibleParams: FlexibleParams? = null,
+    val lightParams: LightParams? = null,
+    val sculptParams: SculptParams? = null,
+    val pbrChannelTransforms: PbrMaterialChannelTransforms = PbrMaterialChannelTransforms.IDENTITY
 ) {
     val isHudAttachment: Boolean get() = attachmentPoint in 31..38
+    val isSculptedPrim: Boolean get() = sculptParams?.isSculptedPrim == true
+    val isFlexiblePrim: Boolean get() = flexibleParams != null
     val isAvatarBodyAttachment: Boolean get() =
         (parentId != 0 || attachedAvatarId != null) && attachmentPoint in 1..56 && attachmentPoint !in 31..38
+
+    fun materialForFace(faceIndex: Int): FaceMaterialParams {
+        val base = faceMaterials[faceIndex] ?: defaultMaterial
+        val rMat = renderMaterialIds[faceIndex] ?: base.renderMaterialId
+        return if (isFullbright && !base.fullbright || rMat != base.renderMaterialId) {
+            base.copy(fullbright = base.fullbright || isFullbright, renderMaterialId = rMat)
+        } else {
+            base
+        }
+    }
+
+    /**
+     * Applies an `ObjectAnimation` (`MSG_OBJECT_ANIMATION`) update to this Animesh [SceneObject],
+     * marking it as an active pseudo-avatar (`isAnimesh = true`) and classifying its primary animation state.
+     */
+    fun withUpdatedAnimations(
+        animationIds: List<UUID>,
+        sequenceIds: Map<UUID, Int> = emptyMap()
+    ): SceneObject {
+        val resolved = AvatarAnimationCatalog.classifyAnimations(
+            animIds = animationIds,
+            sequenceIds = sequenceIds,
+            isSeatedOnPrim = false
+        )
+        return copy(
+            isAnimesh = true,
+            activeAnimationIds = resolved.activeAnimIds,
+            animState = resolved.primaryState
+        )
+    }
+
+    /**
+     * Applies fetched `RenderMaterials` glTF 2.0 material overrides keyed by material UUID
+     * onto `defaultMaterial` and per-face `faceMaterials`.
+     */
+    fun withResolvedRenderMaterials(resolvedById: Map<UUID, FaceMaterialParams>): SceneObject {
+        if (resolvedById.isEmpty()) return this
+        var changed = false
+        val nextDefaultMat = defaultMaterial.renderMaterialId?.let { resolvedById[it] }?.let { gltf ->
+            changed = true
+            mergeGltfIntoFaceMaterial(defaultMaterial, gltf)
+        } ?: defaultMaterial
+
+        val candidateFaces = LinkedHashSet<Int>().apply {
+            addAll(faceMaterials.keys)
+            addAll(renderMaterialIds.keys)
+        }
+        val nextFaceMats = LinkedHashMap<Int, FaceMaterialParams>(candidateFaces.size)
+        for (face in candidateFaces) {
+            val baseFace = faceMaterials[face] ?: nextDefaultMat
+            val matUuid = renderMaterialIds[face] ?: baseFace.renderMaterialId
+            val gltf = matUuid?.let { resolvedById[it] }
+            if (gltf != null) {
+                changed = true
+                nextFaceMats[face] = mergeGltfIntoFaceMaterial(baseFace, gltf)
+            } else if (faceMaterials.containsKey(face)) {
+                nextFaceMats[face] = baseFace
+            }
+        }
+        if (!changed) return this
+
+        val nextDefaultTex = nextDefaultMat.baseColorTextureId ?: defaultTextureId
+        val nextFaceTextures = if (nextFaceMats.values.any { it.baseColorTextureId != null }) {
+            val mergedTex = LinkedHashMap<Int, UUID>(faceTextures)
+            for ((face, fm) in nextFaceMats) {
+                fm.baseColorTextureId?.let { mergedTex[face] = it }
+            }
+            mergedTex
+        } else faceTextures
+
+        val nextDefaultColor = nextDefaultMat.baseColorFactor ?: color
+        val nextFaceColors = if (nextFaceMats.values.any { it.baseColorFactor != null }) {
+            val mergedCol = LinkedHashMap<Int, ColorRgba>(faceColors)
+            for ((face, fm) in nextFaceMats) {
+                fm.baseColorFactor?.let { mergedCol[face] = it }
+            }
+            mergedCol
+        } else faceColors
+
+        return copy(
+            color = nextDefaultColor,
+            defaultTextureId = nextDefaultTex,
+            faceTextures = nextFaceTextures,
+            faceColors = nextFaceColors,
+            defaultMaterial = nextDefaultMat,
+            faceMaterials = nextFaceMats
+        )
+    }
+
+    private fun mergeGltfIntoFaceMaterial(base: FaceMaterialParams, gltf: FaceMaterialParams): FaceMaterialParams {
+        return base.copy(
+            alphaMode = gltf.alphaMode,
+            alphaCutoff = gltf.alphaCutoff,
+            metallicFactor = gltf.metallicFactor ?: base.metallicFactor,
+            roughnessFactor = gltf.roughnessFactor ?: base.roughnessFactor,
+            emissiveColor = gltf.emissiveColor,
+            baseColorFactor = gltf.baseColorFactor ?: base.baseColorFactor,
+            doubleSided = gltf.doubleSided,
+            hasGltfMaterial = true,
+            baseColorTextureId = gltf.baseColorTextureId ?: base.baseColorTextureId,
+            metallicRoughnessTextureId = gltf.metallicRoughnessTextureId ?: base.metallicRoughnessTextureId,
+            normalTextureId = gltf.normalTextureId ?: base.normalTextureId,
+            emissiveTextureId = gltf.emissiveTextureId ?: base.emissiveTextureId,
+            occlusionTextureId = gltf.occlusionTextureId ?: base.occlusionTextureId,
+            normalScale = gltf.normalScale,
+            occlusionStrength = gltf.occlusionStrength,
+            renderMaterialId = gltf.renderMaterialId ?: base.renderMaterialId
+        )
+    }
 }
 
 data class AvatarEntity(
@@ -283,6 +488,13 @@ data class AvatarEntity(
     val legacyName: String = "",
     val position: Vec3,
     val yaw: Float = 0f,
+    val parentId: Int = 0,
+    val localPosition: Vec3 = position,
+    val localRotation: Quat = Quat.fromYaw(yaw),
+    val worldRotation: Quat = Quat.fromYaw(yaw),
+    val animState: AvatarAnimState = AvatarAnimState.STAND,
+    val isTyping: Boolean = false,
+    val activeAnimationIds: List<UUID> = emptyList(),
     val isFlying: Boolean = false,
     val isSitting: Boolean = false,
     val shirtColor: ColorRgba = ColorRgba(0.22f, 0.74f, 0.97f, 1f),
@@ -297,6 +509,7 @@ data class AvatarEntity(
     val bakedLowerTextureId: UUID? = null,
     val bakedEyesTextureId: UUID? = null,
     val bakedHairTextureId: UUID? = null,
+    val bakedTextures: Map<com.example.linkpoint.protocol.AvatarTextureIndex, UUID> = emptyMap(),
     val wearableCount: Int = 0,
     val visualParamsCount: Int = 0,
     val attachments: List<SceneObject> = emptyList(),
@@ -308,8 +521,30 @@ data class AvatarEntity(
     val profileImageId: UUID? = null,
     val partnerId: UUID? = null,
     val isOnline: Boolean = true,
-    val profileLoaded: Boolean = false
+    val profileLoaded: Boolean = false,
+    val playingAnimations: List<PlayingAvatarAnimation> = emptyList(),
+    val jointPoses: Map<String, BlendedJointPose> = emptyMap()
 )
+) {
+    /**
+     * Returns all active server-composited bake channels (`HeadBaked`..`Aux3Baked`),
+     * merging explicit [bakedTextures] with legacy single-channel fields.
+     */
+    fun effectiveBakedTextures(): Map<com.example.linkpoint.protocol.AvatarTextureIndex, UUID> {
+        val merged = LinkedHashMap<com.example.linkpoint.protocol.AvatarTextureIndex, UUID>()
+        bakedHeadTextureId?.let { merged[com.example.linkpoint.protocol.AvatarTextureIndex.HeadBaked] = it }
+        bakedUpperTextureId?.let { merged[com.example.linkpoint.protocol.AvatarTextureIndex.UpperBaked] = it }
+        bakedLowerTextureId?.let { merged[com.example.linkpoint.protocol.AvatarTextureIndex.LowerBaked] = it }
+        bakedEyesTextureId?.let { merged[com.example.linkpoint.protocol.AvatarTextureIndex.EyesBaked] = it }
+        bakedHairTextureId?.let { merged[com.example.linkpoint.protocol.AvatarTextureIndex.HairBaked] = it }
+        merged.putAll(bakedTextures)
+        return merged
+    }
+
+     * Substitutes Bakes on Mesh `IMG_USE_BAKED_*` sentinel UUIDs on mesh body/head/aux attachments
+     * with this avatar's server-composited bake texture UUID (or `null` if not yet baked).
+    fun resolveAttachmentFaceTexture(rawTextureId: UUID?): UUID? =
+        com.example.linkpoint.protocol.AvatarTextureIndex.resolveBomTexture(rawTextureId, effectiveBakedTextures())
 
 /**
  * 2D screen-space projected floating nametag anchored above a 3D avatar head.
@@ -324,6 +559,33 @@ data class ProjectedNametag(
     val isStreaming: Boolean
 )
 
+/**
+ * Parsed Second Life / OpenSimulator `EnvironmentSettings` (EEP / WindLight) region lighting & water state.
+ */
+data class RegionEnvironmentSettings(
+    val sunDirection: Vec3 = Vec3(0.45f, 0.35f, 0.82f).normalized(),
+    val moonDirection: Vec3 = Vec3(-0.40f, -0.35f, 0.80f).normalized(),
+    val sunAzimuthRad: Float = 0.66f,
+    val sunElevationRad: Float = 0.96f,
+    val ambientColor: ColorRgba = ColorRgba(0.38f, 0.42f, 0.48f, 1f),
+    val sunlightColor: ColorRgba = ColorRgba(1.0f, 0.96f, 0.88f, 1f),
+    val blueHorizon: ColorRgba = ColorRgba(0.62f, 0.80f, 0.95f, 1f),
+    val blueDensity: ColorRgba = ColorRgba(0.14f, 0.42f, 0.82f, 1f),
+    val zenithColor: ColorRgba = ColorRgba(0.14f, 0.42f, 0.82f, 1f),
+    val horizonColor: ColorRgba = ColorRgba(0.62f, 0.80f, 0.95f, 1f),
+    val hazeHorizon: Float = 0.22f,
+    val hazeDensity: Float = 0.18f,
+    val cloudDensity: Float = 0.28f,
+    val cloudColor: ColorRgba = ColorRgba(0.94f, 0.95f, 0.98f, 1f),
+    val waterFogColor: ColorRgba = ColorRgba(0.06f, 0.34f, 0.56f, 0.80f),
+    val waterFogDensity: Float = 4.0f,
+    val waterNormalScale: Vec3 = Vec3(2.0f, 2.0f, 1.0f),
+    val fresnelScale: Float = 0.40f,
+    val fresnelOffset: Float = 0.50f,
+    val ambientStrength: Float = 0.42f,
+    val isDaylight: Boolean = true
+)
+
 enum class EnvironmentPreset(
     val label: String,
     val zenith: ColorRgba,
@@ -333,6 +595,15 @@ enum class EnvironmentPreset(
     val waterTint: ColorRgba,
     val ambientStrength: Float
 ) {
+    AUTO_REGION_EEP(
+        label = "Region EEP",
+        zenith = ColorRgba(0.12f, 0.38f, 0.78f, 1f),
+        horizon = ColorRgba(0.66f, 0.78f, 0.92f, 1f),
+        sunColor = ColorRgba(1.0f, 0.94f, 0.85f, 1f),
+        sunDir = Vec3(0.52f, 0.38f, 0.76f),
+        waterTint = ColorRgba(0.06f, 0.32f, 0.52f, 0.80f),
+        ambientStrength = 0.42f
+    ),
     MIDDAY(
         label = "Midday",
         zenith = ColorRgba(0.14f, 0.42f, 0.82f, 1f),
@@ -368,7 +639,30 @@ enum class EnvironmentPreset(
         sunDir = Vec3(0.3f, 0.7f, 0.65f),
         waterTint = ColorRgba(0.03f, 0.22f, 0.30f, 0.82f),
         ambientStrength = 0.38f
-    )
+    );
+
+    fun toRegionEnvironmentSettings(): RegionEnvironmentSettings {
+        val dir = sunDir.normalized()
+        return RegionEnvironmentSettings(
+            sunDirection = dir,
+            ambientColor = ColorRgba(ambientStrength, ambientStrength, ambientStrength * 1.05f, 1f),
+            sunlightColor = sunColor,
+            blueHorizon = horizon,
+            blueDensity = zenith,
+            zenithColor = zenith,
+            horizonColor = horizon,
+            hazeHorizon = 0.20f,
+            hazeDensity = if (this == TWILIGHT) 0.30f else 0.16f,
+            cloudDensity = if (this == CYBER_GRID) 0.10f else 0.26f,
+            waterFogColor = waterTint,
+            waterFogDensity = 4.0f,
+            waterNormalScale = Vec3(2.0f, 2.0f, 1.0f),
+            fresnelScale = 0.42f,
+            fresnelOffset = 0.48f,
+            ambientStrength = ambientStrength,
+            isDaylight = this != MIDNIGHT
+        )
+    }
 }
 
 enum class CameraMode(val label: String) {
