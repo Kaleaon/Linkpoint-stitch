@@ -97,6 +97,7 @@ import com.example.linkpoint.designsystem.LocalLinkpointDesign
 import com.example.linkpoint.designsystem.TelemetryPosition
 import com.example.linkpoint.protocol.LayerHealthStatus
 import com.example.linkpoint.render.LinkpointGlRenderer
+import com.example.linkpoint.rlv.RlvConstants
 import com.example.linkpoint.scene.AvatarHudSlotState
 import com.example.linkpoint.scene.CameraMode
 import com.example.linkpoint.scene.HudAttachmentPoint
@@ -153,6 +154,7 @@ fun InWorldCockpitScreen(
             FloatingAvatarNametagsOverlay(
                 nametags = state.projectedNametags,
                 selectedAvatarId = state.selectedAvatarId,
+                hideNames = state.rlvSnapshot.showNamesRestricted,
                 viewportW = viewportW.value,
                 viewportH = viewportH.value,
                 onSelectAvatar = client::onAvatarSelected
@@ -213,6 +215,7 @@ fun InWorldCockpitScreen(
                         if (state.connection is ConnectionState.Connected) showConnectionDialog = true
                         else client.toggleFloater(DockToolId.STUDIO)
                     },
+                    onRefreshBalance = client::requestBalanceRefresh,
                     modifier = Modifier
                         .align(telemetryAlign)
                         .padding(
@@ -366,7 +369,7 @@ fun InWorldCockpitScreen(
                             .padding(horizontal = 8.dp, vertical = 5.dp)
                     ) {
                         Text(
-                            text = "${latestChat.speaker}: ${latestChat.text}",
+                            text = latestChat.formattedLine(),
                             style = MaterialTheme.typography.labelSmall.copy(
                                 color = tokens.textPrimary,
                                 fontSize = 10.sp
@@ -537,6 +540,50 @@ fun InWorldCockpitScreen(
                     }
                 }
 
+                // Non-intrusive Social Offer Prompts (Teleport Lures & Friendship Offers)
+                val hasSocialPrompt = state.incomingTeleportOffer != null || state.incomingFriendshipOffer != null
+                AnimatedVisibility(
+                    visible = hasSocialPrompt,
+                    enter = fadeIn() + slideInVertically { -it / 3 },
+                    exit = fadeOut() + slideOutVertically { -it / 3 },
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = if (state.toastMessage != null) 76.dp else 44.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.widthIn(max = 360.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        state.incomingTeleportOffer?.let { lure ->
+                            SocialOfferBannerCard(
+                                badge = if (lure.isTeleportRequest) "TELEPORT REQUEST" else "TELEPORT OFFER",
+                                senderName = lure.fromName,
+                                message = lure.message,
+                                accentColor = tokens.accentPrimary,
+                                onAccept = client::acceptTeleportOffer,
+                                onDecline = client::declineTeleportOffer,
+                                bannerTestTag = "teleport_offer_banner",
+                                acceptTestTag = "teleport_offer_accept_button",
+                                declineTestTag = "teleport_offer_decline_button"
+                            )
+                        }
+                        state.incomingFriendshipOffer?.let { offer ->
+                            SocialOfferBannerCard(
+                                badge = "FRIENDSHIP OFFER",
+                                senderName = offer.fromName,
+                                message = offer.message,
+                                accentColor = tokens.accentSecondary,
+                                onAccept = client::acceptFriendshipOffer,
+                                onDecline = client::declineFriendshipOffer,
+                                bannerTestTag = "friendship_offer_banner",
+                                acceptTestTag = "friendship_offer_accept_button",
+                                declineTestTag = "friendship_offer_decline_button"
+                            )
+                        }
+                    }
+                }
+
                 // Transient System Feedback Toast Pill (tucked cleanly under top bar)
                 AnimatedVisibility(
                     visible = state.toastMessage != null,
@@ -573,30 +620,84 @@ fun InWorldCockpitScreen(
         }
     }
 
-    // LSL ScriptDialog Prompt Modal (from EventQueueGet CAPS)
+    // LSL ScriptDialog & llTextBox Prompt Modal (from EventQueueGet CAPS or LLUDP MSG_SCRIPT_DIALOG)
     state.scriptDialog?.let { dlg ->
-        val dlgTokens = LocalLinkpointDesign.current
-        AlertDialog(
-            onDismissRequest = client::dismissScriptDialog,
-            containerColor = dlgTokens.surfaceFloater,
-            title = { Text(dlg.objectName, color = dlgTokens.textPrimary) },
-            text = { Text(dlg.message, color = dlgTokens.textSecondary) },
-            confirmButton = {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    dlg.buttons.take(3).forEach { label ->
-                        TextButton(onClick = { client.respondScriptDialog(label, dlg.channel) }) {
-                            Text(label, color = dlgTokens.accentPrimary)
-                        }
-                    }
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = client::dismissScriptDialog) {
-                    Text("Ignore", color = dlgTokens.textMuted)
-                }
-            }
+        ScriptDialogModal(
+            prompt = dlg,
+            client = client
         )
     }
+
+    state.activeNotecardPreview?.let { (title, body) ->
+        val noteTokens = LocalLinkpointDesign.current
+        AlertDialog(
+            onDismissRequest = client::dismissNotecardPreview,
+            containerColor = noteTokens.surfaceFloater,
+            title = { Text(title, color = noteTokens.textPrimary) },
+            text = { Text(body, color = noteTokens.textSecondary) },
+            confirmButton = {
+                TextButton(onClick = client::dismissNotecardPreview) {
+                    Text("Close", color = noteTokens.accentPrimary)
+                }
+            }
+        ),
+    }
+    // LSL ScriptQuestion Permission Prompt Modal (with PERMISSION_DEBIT warning highlight)
+    state.scriptQuestion?.let { permPrompt ->
+        ScriptPermissionModal(
+            prompt = permPrompt,
+            client = client
+
+@Composable
+private fun SocialOfferBannerCard(
+    badge: String,
+    senderName: String,
+    message: String,
+    accentColor: Color,
+    onAccept: () -> Unit,
+    onDecline: () -> Unit,
+    bannerTestTag: String,
+    acceptTestTag: String,
+    declineTestTag: String
+) {
+    val tokens = LocalLinkpointDesign.current
+    val shape = RoundedCornerShape(tokens.buttonRadius.coerceAtMost(14.dp))
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 10.dp)
+            .clip(shape)
+            .background(tokens.surfaceFloater.copy(alpha = 0.94f))
+            .border(1.dp, accentColor.copy(alpha = 0.85f), shape)
+            .padding(horizontal = 12.dp, vertical = 10.dp)
+            .testTag(bannerTestTag),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+            LinkpointStatusChip(label = badge, color = accentColor)
+            Text(
+                text = senderName,
+                style = MaterialTheme.typography.labelMedium.copy(
+                    color = tokens.textPrimary,
+                    fontWeight = FontWeight.Bold
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            text = message,
+            style = MaterialTheme.typography.bodySmall.copy(color = tokens.textSecondary),
+            maxLines = 2,
+            horizontalArrangement = Arrangement.End,
+            LinkpointStatusChip(
+                label = "Decline",
+                color = tokens.textMuted,
+                onClick = onDecline,
+                modifier = Modifier.testTag(declineTestTag)
+            Spacer(Modifier.width(8.dp))
+                label = "Accept",
+                color = tokens.statusOnline,
+                onClick = onAccept,
+                modifier = Modifier.testTag(acceptTestTag)
 }
 
 @Composable
@@ -794,6 +895,7 @@ private fun NativeGlViewport(
 private fun FloatingAvatarNametagsOverlay(
     nametags: List<ProjectedNametag>,
     selectedAvatarId: UUID?,
+    hideNames: Boolean,
     viewportW: Float,
     viewportH: Float,
     onSelectAvatar: (UUID) -> Unit
@@ -812,7 +914,8 @@ private fun FloatingAvatarNametagsOverlay(
     Box(modifier = Modifier.fillMaxSize()) {
         nametags.forEach { tag ->
             val isSelected = selectedAvatarId == tag.agentId
-            val approxW = (tag.displayName.length * 6.5f + 42f).coerceIn(76f, 178f)
+            val shownName = if (hideNames && !tag.isSelf) RlvConstants.REDACTED_TEXT else tag.displayName
+            val approxW = (shownName.length * 6.5f + 42f).coerceIn(76f, 178f)
             val xDp = (tag.normX * viewportW - approxW * 0.5f).coerceIn(8f, (viewportW - approxW - 8f).coerceAtLeast(8f))
             val yDp = (tag.normY * viewportH - 18f).coerceIn(48f, (viewportH - 84f).coerceAtLeast(48f))
 
@@ -849,7 +952,7 @@ private fun FloatingAvatarNametagsOverlay(
                         )
                 )
                 Text(
-                    text = if (tag.isSelf) tag.displayName else "${tag.displayName} • ${tag.distanceMeters.roundToInt()}m",
+                    text = if (tag.isSelf) shownName else "$shownName • ${tag.distanceMeters.roundToInt()}m",
                     style = MaterialTheme.typography.labelSmall.copy(
                         fontSize = 10.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -941,6 +1044,7 @@ private fun CompactTelemetryPill(
     state: ViewerState,
     isWideScreen: Boolean,
     onTapTelemetry: () -> Unit,
+    onRefreshBalance: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val tokens = LocalLinkpointDesign.current
@@ -961,7 +1065,12 @@ private fun CompactTelemetryPill(
     }
 
     val pos = state.avatarPosition
+    val hideLoc = state.rlvSnapshot.showLocRestricted
+    val displayRegionTitle = if (hideLoc && state.connection !is ConnectionState.Disconnected) RlvConstants.REDACTED_TEXT else regionTitle
+    val rlvBadge = if (state.rlvSnapshot.activeRuleCount > 0) " • RLV:${state.rlvSnapshot.activeRuleCount}" else ""
     val stats = state.assetStats
+    val showBalanceBadge = state.connection is ConnectionState.Connected ||
+        state.connection is ConnectionState.LocalSandbox
     val pillShape = RoundedCornerShape(
         when (tokens.language) {
             DesignLanguage.LCARS -> 99.dp
@@ -973,7 +1082,7 @@ private fun CompactTelemetryPill(
 
     Row(
         modifier = modifier
-            .widthIn(max = if (isWideScreen) 420.dp else 255.dp)
+            .widthIn(max = if (isWideScreen) 470.dp else 284.dp)
             .clip(pillShape)
             .background(tokens.surfaceChrome.copy(alpha = 0.72f))
             .border(1.dp, tokens.borderHairline.copy(alpha = 0.75f), pillShape)
@@ -996,7 +1105,7 @@ private fun CompactTelemetryPill(
                 horizontalArrangement = Arrangement.spacedBy(5.dp)
             ) {
                 Text(
-                    text = tokens.formatHeader(regionTitle),
+                    text = tokens.formatHeader(displayRegionTitle),
                     style = MaterialTheme.typography.labelMedium.copy(
                         color = if (tokens.language == DesignLanguage.LCARS) tokens.accentPrimary else tokens.textPrimary,
                         fontWeight = FontWeight.Bold,
@@ -1019,8 +1128,9 @@ private fun CompactTelemetryPill(
             val assetSuffix = if (state.connection is ConnectionState.Connected) {
                 " • M:${stats.meshesLoaded} T:${stats.texturesLoaded}"
             } else ""
+            val coordsLabel = if (hideLoc) RlvConstants.REDACTED_TEXT else "<${pos.x.toInt()},${pos.y.toInt()},${pos.z.toInt()}>"
             Text(
-                text = "<${pos.x.toInt()},${pos.y.toInt()},${pos.z.toInt()}> • ${state.fps}fps$assetSuffix",
+                text = "$coordsLabel • ${state.fps}fps$rlvBadge$assetSuffix",
                 style = MaterialTheme.typography.labelSmall.copy(
                     fontFamily = tokens.monoFont,
                     color = tokens.textSecondary,
@@ -1028,6 +1138,12 @@ private fun CompactTelemetryPill(
                 ),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
+            )
+        }
+        if (showBalanceBadge) {
+            LindenBalanceBadge(
+                balance = state.lindenBalance,
+                onRefreshBalance = onRefreshBalance
             )
         }
     }
