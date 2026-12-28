@@ -161,6 +161,24 @@ sealed class SimEvent {
         val description: String
     ) : SimEvent()
 
+    data class ParcelPropertiesReceived(
+        val parcel: LludpPackets.ParsedParcelProperties
+    ) : SimEvent()
+
+    data class SoundTriggered(
+        val sound: LludpPackets.ParsedSoundTrigger
+    ) : SimEvent()
+
+    data class AttachedSoundReceived(
+        val sound: LludpPackets.ParsedAttachedSound
+    ) : SimEvent()
+
+    data class AttachedSoundGainChanged(
+        val change: LludpPackets.ParsedAttachedSoundGainChange
+    ) : SimEvent()
+
+    data class SoundsPreloaded(
+        val entries: List<LludpPackets.ParsedPreloadSoundEntry>
     data class ScriptQuestionReceived(
         val taskId: UUID,
         val itemId: UUID,
@@ -170,18 +188,13 @@ sealed class SimEvent {
         val permissions: List<ScriptAndEconomyProtocol.LslPermissionInfo>,
         val hasDebitPermission: Boolean,
         val experienceId: UUID = UUID(0L, 0L)
-    ) : SimEvent()
-
     data class ScriptDialogReceived(
         val objectId: UUID,
-        val objectName: String,
         val ownerName: String,
         val message: String,
         val buttons: List<String>,
         val channel: Int,
         val isTextBox: Boolean
-    ) : SimEvent()
-
     data class MoneyBalanceReceived(
         val moneyBalance: Int,
         val transactionSuccess: Boolean,
@@ -892,6 +905,35 @@ class LludpCircuitEngine {
                     }
                 }
             }
+            LludpPackets.MSG_PARCEL_PROPERTIES -> {
+                val parsed = LludpPackets.parseParcelProperties(buf)
+                if (parsed != null) {
+                    _events.tryEmit(SimEvent.ParcelPropertiesReceived(parsed))
+                }
+            }
+            LludpPackets.MSG_SOUND_TRIGGER -> {
+                val parsed = LludpPackets.parseSoundTrigger(buf)
+                if (parsed != null) {
+                    _events.tryEmit(SimEvent.SoundTriggered(parsed))
+                }
+            }
+            LludpPackets.MSG_ATTACHED_SOUND -> {
+                val parsed = LludpPackets.parseAttachedSound(buf)
+                if (parsed != null) {
+                    _events.tryEmit(SimEvent.AttachedSoundReceived(parsed))
+                }
+            }
+            LludpPackets.MSG_ATTACHED_SOUND_GAIN_CHANGE -> {
+                val parsed = LludpPackets.parseAttachedSoundGainChange(buf)
+                if (parsed != null) {
+                    _events.tryEmit(SimEvent.AttachedSoundGainChanged(parsed))
+                }
+            }
+            LludpPackets.MSG_PRELOAD_SOUND -> {
+                val entries = LludpPackets.parsePreloadSound(buf)
+                if (entries.isNotEmpty()) {
+                    _events.tryEmit(SimEvent.SoundsPreloaded(entries))
+                }
             LludpPackets.MSG_SCRIPT_QUESTION -> {
                 val parsed = LludpPackets.parseScriptQuestion(buf)
                 if (parsed != null && parsed.questions != 0) {
@@ -906,16 +948,10 @@ class LludpCircuitEngine {
                             hasDebitPermission = parsed.hasDebitPermission,
                             experienceId = parsed.experienceId
                         )
-                    )
-                }
-            }
             LludpPackets.MSG_SCRIPT_DIALOG -> {
                 val parsed = LludpPackets.parseScriptDialog(buf)
-                if (parsed != null) {
-                    _events.tryEmit(
                         SimEvent.ScriptDialogReceived(
                             objectId = parsed.objectId,
-                            objectName = parsed.objectName,
                             ownerName = parsed.ownerName,
                             message = parsed.message,
                             buttons = parsed.buttons,
@@ -928,37 +964,16 @@ class LludpCircuitEngine {
                         simIp = parsed.simIp,
                         simPort = parsed.simPort
                         SimEvent.EnableSimulatorReceived(
-                        )
-                    )
-                }
-            }
             LludpPackets.MSG_MONEY_BALANCE_REPLY -> {
                 val parsed = LludpPackets.parseMoneyBalanceReply(buf, hasRoutedTargetHeader = false)
-                if (parsed != null) {
-                    _events.tryEmit(
                         SimEvent.MoneyBalanceReceived(
                             moneyBalance = parsed.moneyBalance,
                             transactionSuccess = parsed.transactionSuccess,
                             description = parsed.description,
                             amount = parsed.amount,
                             transactionType = parsed.transactionType
-                        )
-                    )
-                }
-            }
             LludpPackets.MSG_ROUTED_MONEY_BALANCE_REPLY -> {
                 val parsed = LludpPackets.parseMoneyBalanceReply(buf, hasRoutedTargetHeader = true)
-                if (parsed != null) {
-                    _events.tryEmit(
-                        SimEvent.MoneyBalanceReceived(
-                            moneyBalance = parsed.moneyBalance,
-                            transactionSuccess = parsed.transactionSuccess,
-                            description = parsed.description,
-                            amount = parsed.amount,
-                            transactionType = parsed.transactionType
-                        )
-                    )
-                }
             LludpPackets.MSG_DISABLE_SIMULATOR -> {
                 val matched = neighborSimulators.entries.firstOrNull { (_, ep) ->
                     ep.simIp == sourceIp && ep.simPort == sourcePort
@@ -980,6 +995,11 @@ class LludpCircuitEngine {
                 _events.tryEmit(SimEvent.LoggedOut)
             }
         }
+    }
+
+    internal fun dispatchRawPacketForTesting(raw: ByteArray, length: Int = raw.size) {
+        val decoded = LludpPackets.decodePacket(raw, length) ?: return
+        handleDecodedPacket(decoded)
     }
 
     private fun parseObjectUpdate(buf: ByteBuffer) {
