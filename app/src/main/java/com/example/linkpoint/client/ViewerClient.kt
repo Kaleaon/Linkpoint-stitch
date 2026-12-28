@@ -58,6 +58,7 @@ interface ViewerClient {
     fun toggleFly()
     fun elevateAvatar(deltaZ: Float)
     fun toggleSitOnSelected()
+    fun standUp() = toggleSitOnSelected()
     fun cycleCameraMode(mode: CameraMode? = null)
     fun focusCameraOn(position: Vec3?)
     fun onViewportMetricsChanged(isWideScreen: Boolean)
@@ -109,6 +110,7 @@ interface ViewerClient {
     fun toggleMuteAvatar(agentId: UUID, avatarName: String)
     fun searchMapRegions(query: String)
     fun teleportToRegion(regionName: String, x: Int, y: Int, z: Int)
+    fun teleportToLandmark(regionName: String, x: Int, y: Int, z: Int) = teleportToRegion(regionName, x, y, z)
     fun teleportHome()
     fun teleportToLandmark(itemOrAssetId: UUID, name: String = "Landmark")
     fun openSlurl(slurl: String)
@@ -119,11 +121,12 @@ interface ViewerClient {
     fun deleteLandmark(landmarkId: String)
     fun toggleInventoryFolder(folderId: UUID)
     fun toggleWearInventoryItem(itemId: UUID, targetHudSlot: Int? = null)
+    fun openInventoryNotecard(itemId: UUID) {}
+    fun dismissNotecardPreview() {}
     fun attachObjectFromInventory(itemId: UUID, attachmentPoint: Int = 0, add: Boolean = false) {}
     fun detachInventoryItem(itemId: UUID) {}
     fun syncCurrentOutfitFolder() {}
     fun isAis3CofActive(): Boolean = false
-    fun openInventoryNotecard(itemId: UUID) {}
     fun dismissNotecardViewer() {}
     fun openInventoryTexture(itemId: UUID) {}
     fun dismissTexturePreview() {}
@@ -135,6 +138,12 @@ interface ViewerClient {
     fun payAvatar(targetAvatarId: UUID, targetName: String, amount: Int, description: String = "")
     fun payObject(targetObject: SceneObject, amount: Int, description: String = "")
     fun dismissToast()
+
+    // RLV / RLVa Behavioral Restriction Engine Controls
+    fun setRlvaEnabled(enabled: Boolean) {}
+    fun clearAllRlvRestrictions() {}
+    fun clearRlvObjectRestrictions(objectId: UUID) {}
+    fun triggerSandboxRlvDemo(preset: String = "lock_and_gag") {}
 
     // Personal Layout & Multi-Language Design Studio
     fun setDesignLanguage(language: DesignLanguage)

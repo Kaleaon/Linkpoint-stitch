@@ -61,6 +61,7 @@ import com.example.linkpoint.designsystem.DesignLanguage
 import com.example.linkpoint.designsystem.LinkpointFloaterHeader
 import com.example.linkpoint.designsystem.LinkpointStatusChip
 import com.example.linkpoint.designsystem.LocalLinkpointDesign
+import com.example.linkpoint.rlv.RlvConstants
 import com.example.linkpoint.protocol.SlurlParser
 import com.example.linkpoint.store.ChatRange
 import com.example.linkpoint.store.ViewerState
@@ -448,6 +449,28 @@ fun RadarFloaterContent(
                 onClick = { activeTab = 0 },
                 modifier = Modifier.testTag("radar_tab_nearby")
             )
+        } else {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 260.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(state.nearbyAvatars, key = { it.agentId }) { av ->
+                    val shape = RoundedCornerShape(tokens.buttonRadius.coerceAtMost(12.dp))
+                    val altSign = if (av.altitudeDelta >= 0) "+" else ""
+                    val shownName = if (state.rlvSnapshot.showNamesRestricted) RlvConstants.REDACTED_TEXT else av.name
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(shape)
+                            .background(tokens.surfaceElevated.copy(alpha = 0.78f))
+                            .border(1.dp, tokens.borderHairline, shape)
+                            .clickable { client.onAvatarSelected(av.agentId) }
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
             LinkpointStatusChip(
                 label = "Friends ($onlineFriendsCount/${state.friends.size})",
                 color = if (activeTab == 1) tokens.accentSecondary else tokens.textMuted,
@@ -462,17 +485,7 @@ fun RadarFloaterContent(
                     text = "No other avatars currently within region sensor range.",
                     style = MaterialTheme.typography.bodySmall.copy(color = tokens.textMuted),
                     modifier = Modifier.padding(vertical = 18.dp)
-                )
-            } else {
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxWidth()
                         .heightIn(max = 240.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    items(state.nearbyAvatars, key = { it.agentId }) { av ->
-                        val shape = RoundedCornerShape(tokens.buttonRadius.coerceAtMost(12.dp))
-                        val altSign = if (av.altitudeDelta >= 0) "+" else ""
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -484,16 +497,26 @@ fun RadarFloaterContent(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
+                            Icon(
+                                imageVector = if (av.isFlying) Icons.Default.FlightTakeoff else Icons.Default.Person,
+                                contentDescription = null,
+                                tint = if (av.isFlying) tokens.accentSecondary else tokens.accentPrimary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Column {
+                                Text(
+                                    text = shownName,
+                                    style = MaterialTheme.typography.bodyMedium.copy(
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = tokens.textPrimary
+                                    ),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 modifier = Modifier.weight(1f)
                             ) {
-                                Icon(
-                                    imageVector = if (av.isFlying) Icons.Default.FlightTakeoff else Icons.Default.Person,
-                                    contentDescription = null,
-                                    tint = if (av.isFlying) tokens.accentSecondary else tokens.accentPrimary,
-                                    modifier = Modifier.size(20.dp)
                                 )
                                 Column {
                                     Text(
@@ -594,6 +617,8 @@ fun RadarFloaterContent(
                                     )
                                 }
                             }
+                            IconButton(onClick = { client.openImWith(av.agentId, shownName) }) {
+                                Icon(Icons.Default.ChatBubbleOutline, contentDescription = "Open IM", tint = tokens.accentSecondary)
                             Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                                 IconButton(
                                     onClick = { client.openImWith(friend.agentId, friend.name) },
@@ -605,16 +630,11 @@ fun RadarFloaterContent(
                                         tint = tokens.accentSecondary
                                     )
                                 }
-                                IconButton(
                                     onClick = { client.offerTeleport(friend.agentId, friend.name) },
                                     modifier = Modifier.testTag("friend_lure_${friend.agentId}")
-                                ) {
-                                    Icon(
                                         imageVector = Icons.Default.Explore,
                                         contentDescription = "Offer Teleport to ${friend.name}",
                                         tint = if (friend.isOnline) tokens.accentPrimary else tokens.textMuted
-                                    )
-                                }
                             }
                         }
                     }
