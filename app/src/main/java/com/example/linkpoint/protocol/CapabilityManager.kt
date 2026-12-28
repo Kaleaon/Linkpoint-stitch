@@ -114,6 +114,21 @@ sealed class CapsEvent {
         val description: String = ""
     ) : CapsEvent()
     data class AttachmentsUpdated(val updates: List<CapsAttachmentTransform>) : CapsEvent()
+    data class ChatterBoxInvitationReceived(
+        val sessionId: UUID,
+        val sessionName: String,
+        val fromAgentId: UUID?,
+        val fromName: String,
+        val message: String
+    ) : CapsEvent()
+    data class ChatterBoxSessionEventReceived(
+        val sessionId: UUID,
+        val sessionName: String,
+        val success: Boolean,
+        val fromAgentId: UUID? = null,
+        val fromName: String? = null,
+        val chatMessage: String? = null
+    ) : CapsEvent()
     data class EnvironmentUpdated(val settings: com.example.linkpoint.scene.RegionEnvironmentSettings) : CapsEvent()
     data class RenderMaterialsUpdated(val materials: Map<UUID, com.example.linkpoint.scene.FaceMaterialParams>) : CapsEvent()
     data class GenericNotice(val title: String, val message: String) : CapsEvent()
@@ -183,6 +198,7 @@ class CapabilityManager(
 
     companion object {
         private val LLSD_XML_MEDIA = "application/llsd+xml; charset=utf-8".toMediaType()
+        internal val REQUESTED_CAPS = listOf(
         val REQUESTED_CAPS = listOf(
 
         const val CAP_INVENTORY_API_V3 = "InventoryAPIv3"
@@ -212,6 +228,10 @@ class CapabilityManager(
             "AttachmentResources",
             "UpdateAgentInformation",
             "ChatSessionRequest",
+            "GroupAPIv1",
+            "GroupMemberData",
+            "AcceptFriendship",
+            "DeclineFriendship",
             "MapLayer",
             "RenderMaterials",
             "EnvironmentSettings",
@@ -1042,24 +1062,50 @@ class CapabilityManager(
                     )
                 )
             }
+            "ChatterBoxInvitation",
+            "ChatterBoxSessionEventReply",
+            "ChatterBoxSessionStartReply",
+            "ChatterBoxSessionEvent" -> {
+                when (val parsed = SocialProtocolPackets.parseChatterBoxEvent(message, body)) {
+                    is SocialProtocolPackets.ParsedChatterBoxEvent.Invitation -> {
+                        _capsEvents.tryEmit(
+                            CapsEvent.ChatterBoxInvitationReceived(
+                                sessionId = parsed.sessionId,
+                                sessionName = parsed.sessionName,
+                                fromAgentId = parsed.fromAgentId,
+                                fromName = parsed.fromName,
+                                message = parsed.message
+                            )
+                        )
+                    }
+                    is SocialProtocolPackets.ParsedChatterBoxEvent.SessionEventReply -> {
+                        _capsEvents.tryEmit(
+                            CapsEvent.ChatterBoxSessionEventReceived(
+                                sessionId = parsed.sessionId,
+                                sessionName = parsed.sessionName,
+                                success = parsed.success,
+                                fromAgentId = parsed.fromAgentId,
+                                fromName = parsed.fromName,
+                                chatMessage = parsed.chatMessage
+                            )
+                        )
+                    }
+                    null -> {
+                        val sessionName = body["session_name"].asString("Group Chat")
+                        _capsEvents.tryEmit(CapsEvent.GenericNotice("Chat Invitation", sessionName))
+                    }
+                }
             "MoneyBalanceReply" -> {
                 val moneyData = body["MoneyData"].asList().firstOrNull()
                     ?: (body["MoneyData"] as? LlsdValue.MapVal)
                     ?: return
                 val balance = moneyData["MoneyBalance"].asInt(Int.MIN_VALUE)
                 if (balance != Int.MIN_VALUE) {
-                    _capsEvents.tryEmit(
                         CapsEvent.MoneyBalanceUpdated(
                             moneyBalance = balance,
                             transactionSuccess = moneyData["TransactionSuccess"].asBool(true),
                             description = moneyData["Description"].asString().trim()
-                        )
-                    )
-                }
-            }
             "ChatterBoxInvitation" -> {
-                val sessionName = body["session_name"].asString("Group Chat")
-                _capsEvents.tryEmit(CapsEvent.GenericNotice("Chat Invitation", sessionName))
             }
             "AgentAttachments",
             "AvatarAttachments",
@@ -1721,8 +1767,152 @@ class CapabilityManager(
 
     fun hasCapability(name: String): Boolean = capabilities.containsKey(name)
 
+    internal fun dispatchCapsEventForTest(message: String, body: LlsdValue) {
+        dispatchCapsEvent(message, body)
+    }
+
+    /**
+     * Invokes the Second Life `ChatSessionRequest` HTTP capability (`StartSession` or `AcceptInvitation`).
+     */
+    suspend fun requestChatSession(
+        method: SocialProtocolPackets.ChatSessionRequestMethod,
+        sessionId: UUID
+    ): Boolean = withContext(Dispatchers.IO) {
+        val url = capabilities["ChatSessionRequest"] ?: return@withContext false
+        val payload = SocialProtocolPackets.buildChatSessionRequestLlsd(method, sessionId)
+        val xmlPayload = LlsdCodec.toXml(payload)
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", XmlRpcLoginClient.VIEWER_USER_AGENT)
+            .header("Accept", "application/llsd+xml, text/xml")
+            .post(xmlPayload.toRequestBody(LLSD_XML_MEDIA))
+            .build()
+        try {
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@withContext false
+                val respText = resp.body?.string().orEmpty()
+                if (respText.isNotBlank()) {
+                    val parsed = LlsdCodec.parseXml(respText)
+                    val sessionEvent = SocialProtocolPackets.parseChatterBoxEvent("ChatterBoxSessionEventReply", parsed)
+                    if (sessionEvent is SocialProtocolPackets.ParsedChatterBoxEvent.SessionEventReply) {
+                        _capsEvents.tryEmit(
+                            CapsEvent.ChatterBoxSessionEventReceived(
+                                sessionId = sessionEvent.sessionId,
+                                sessionName = sessionEvent.sessionName,
+                                success = sessionEvent.success,
+                                fromAgentId = sessionEvent.fromAgentId,
+                                fromName = sessionEvent.fromName,
+                                chatMessage = sessionEvent.chatMessage
+                            )
+                        )
+                    }
+                }
+                true
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    suspend fun startGroupChatSession(sessionId: UUID): Boolean =
+        requestChatSession(SocialProtocolPackets.ChatSessionRequestMethod.StartSession, sessionId)
+
+    suspend fun acceptGroupChatInvitation(sessionId: UUID): Boolean =
+        requestChatSession(SocialProtocolPackets.ChatSessionRequestMethod.AcceptInvitation, sessionId)
+
+    /**
+     * Invokes the Second Life `AcceptFriendship` HTTP capability (`?transaction=<imSessionId>`
+     * with LLSD XML `POST`) when granted by the region. Returns `false` when the capability is
+     * absent (e.g. OpenSimulator) or fails so callers automatically fall back to UDP `0xFFFF0129`.
+     */
+    suspend fun acceptFriendship(
+        transactionId: UUID,
+        fromAgentId: UUID? = null,
+        callingCardFolderId: UUID = UUID(0L, 0L),
+        agentName: String = ""
+    ): Boolean = withContext(Dispatchers.IO) {
+        val baseUrl = capabilities["AcceptFriendship"]?.takeIf { it.isNotBlank() } ?: return@withContext false
+        val targetUrl = SocialProtocolPackets.buildFriendshipCapabilityUrl(
+            baseUrl = baseUrl,
+            transactionId = transactionId,
+            fromAgentId = fromAgentId,
+            agentName = agentName
+        )
+        val xmlPayload = LlsdCodec.toXml(
+            SocialProtocolPackets.buildAcceptFriendshipLlsd(
+                transactionId = transactionId,
+                fromAgentId = fromAgentId,
+                callingCardFolderId = callingCardFolderId
+            )
+        )
+        val req = Request.Builder()
+            .url(targetUrl)
+            .header("User-Agent", XmlRpcLoginClient.VIEWER_USER_AGENT)
+            .header("Accept", "application/llsd+xml, text/xml")
+            .post(xmlPayload.toRequestBody(LLSD_XML_MEDIA))
+            .build()
+        try {
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@withContext false
+                SocialProtocolPackets.parseFriendshipCapabilityResponse(resp.body?.string().orEmpty())
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Invokes the Second Life `DeclineFriendship` HTTP capability (`?transaction=<imSessionId>`
+     * with LLSD XML `POST`) when granted by the region. Returns `false` when the capability is
+     * absent (e.g. OpenSimulator) or fails so callers automatically fall back to UDP `0xFFFF012A`.
+     */
+    suspend fun declineFriendship(
+        transactionId: UUID,
+        fromAgentId: UUID? = null
+    ): Boolean = withContext(Dispatchers.IO) {
+        val baseUrl = capabilities["DeclineFriendship"]?.takeIf { it.isNotBlank() } ?: return@withContext false
+        val targetUrl = SocialProtocolPackets.buildFriendshipCapabilityUrl(
+            baseUrl = baseUrl,
+            transactionId = transactionId,
+            fromAgentId = fromAgentId
+        )
+        val xmlPayload = LlsdCodec.toXml(
+            SocialProtocolPackets.buildDeclineFriendshipLlsd(
+                transactionId = transactionId,
+                fromAgentId = fromAgentId
+            )
+        )
+        val req = Request.Builder()
+            .url(targetUrl)
+            .header("User-Agent", XmlRpcLoginClient.VIEWER_USER_AGENT)
+            .header("Accept", "application/llsd+xml, text/xml")
+            .post(xmlPayload.toRequestBody(LLSD_XML_MEDIA))
+            .build()
+        try {
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@withContext false
+                SocialProtocolPackets.parseFriendshipCapabilityResponse(resp.body?.string().orEmpty())
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     fun getCapabilityUrl(name: String): String? = capabilities[name]
 
+    internal fun setCapabilityUrlForTesting(name: String, url: String) {
+        capabilities[name] = url
+    }
+
+    internal fun dispatchCapsEventForTesting(message: String, body: LlsdValue) {
+        dispatchCapsEvent(message, body)
+    }
     fun snapshotCapabilities(): Map<String, String> = capabilities.toMap()
 
     fun shutdown() {
