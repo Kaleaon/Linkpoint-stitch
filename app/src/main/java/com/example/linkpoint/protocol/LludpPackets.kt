@@ -25,14 +25,17 @@ object LludpPackets {
     const val MSG_LAYER_DATA: Int = 11
     const val MSG_OBJECT_UPDATE: Int = 12
     const val MSG_OBJECT_UPDATE_COMPRESSED: Int = 13
+    const val MSG_OBJECT_UPDATE_CACHED: Int = 14
     const val MSG_IMPROVED_TERSE_OBJECT_UPDATE: Int = 15
     const val MSG_KILL_OBJECT: Int = 16
+    const val MSG_AVATAR_ANIMATION: Int = 20
+    const val MSG_OBJECT_ANIMATION: Int = 30
     const val MSG_PARCEL_PROPERTIES: Int = 0x17          // High 23, Zerocoded (UDPDeprecated on Agni; OpenSim fallback)
     const val MSG_SOUND_TRIGGER: Int = 0x1D              // High 29, Unencoded
-    const val MSG_AVATAR_ANIMATION: Int = 20
     const val MSG_OBJECT_ANIMATION: Int = 30 // High 30 (0x1E) — Rigged Animesh ObjectAnimation (Unencoded)
 
     // Medium frequency message IDs (0xFF + 1 byte)
+    const val MSG_REQUEST_MULTIPLE_OBJECTS: Int = 0xFF03
     const val MSG_COARSE_LOCATION_UPDATE: Int = 0xFF06
     const val MSG_PARCEL_PROPERTIES_REQUEST: Int = 0xFF0B // Medium 11, Zerocoded
     const val MSG_ATTACHED_SOUND: Int = 0xFF0D            // Medium 13, Unencoded
@@ -65,6 +68,10 @@ object LludpPackets {
     const val SOUND_SYNC_PENDING: Int = 0x08
     const val SOUND_QUEUE: Int = 0x10
     const val SOUND_PRIO: Int = 0x20
+
+    // RequestMultipleObjects CacheMissType values (message_template.msg)
+    const val CACHE_MISS_TYPE_FULL: Int = 0
+    const val CACHE_MISS_TYPE_CRC: Int = 1
 
     // Low frequency message IDs (0xFFFF + 2 bytes)
     const val MSG_USE_CIRCUIT_CODE: Int = 0xFFFF0003.toInt()
@@ -212,6 +219,29 @@ object LludpPackets {
         val messageId: Int,
         val payload: ByteBuffer,
         val acks: List<Int>
+    )
+
+    data class CachedObjectCheckEntry(
+        val localId: Int,
+        val crc: Int,
+        val updateFlags: Int
+    )
+
+    data class DecodedObjectUpdateCached(
+        val regionHandle: Long,
+        val timeDilation: Int,
+        val objects: List<CachedObjectCheckEntry>
+    )
+
+    data class ObjectCacheMissRequest(
+        val localId: Int,
+        val cacheMissType: Int = CACHE_MISS_TYPE_FULL
+    )
+
+    data class DecodedRequestMultipleObjects(
+        val agentId: UUID,
+        val sessionId: UUID,
+        val requests: List<ObjectCacheMissRequest>
     )
 
     data class ParsedRegionHandshake(
@@ -375,7 +405,8 @@ object LludpPackets {
         messageId: Int,
         body: ByteArray,
         acks: List<Int> = emptyList(),
-        useZeroCoding: Boolean = false
+        useZeroCoding: Boolean = false,
+        forceZeroCoding: Boolean = false
     ): ByteArray {
         val rawMsg = ByteArrayOutputStream(body.size + 4)
         when {
@@ -395,6 +426,9 @@ object LludpPackets {
         }
         rawMsg.write(body)
         val msgBytes = rawMsg.toByteArray()
+        val shouldZeroCode = useZeroCoding || forceZeroCoding
+        val encoded = if (shouldZeroCode) zeroEncode(msgBytes) else msgBytes
+        val actuallyZeroCoded = forceZeroCoding || (useZeroCoding && encoded.size < msgBytes.size)
         val allowZeroCoding = useZeroCoding && !isStrictlyUnencodedMessage(messageId)
         val payloadBytes = if (useZeroCoding) zeroEncode(msgBytes) else msgBytes
         val canZeroCode = useZeroCoding && isZeroCodedMessage(messageId)
@@ -1008,6 +1042,29 @@ object LludpPackets {
         return buf.array()
     }
 
+    /**
+     * Decodes `ObjectUpdateCached` (`High 14` = `0x0E`, `Trusted`, `Unencoded`):
+     * - `RegionData Single`: `RegionHandle` (U64 LE), `TimeDilation` (U16 LE)
+     * - `ObjectData Variable` (U8 count): `[ID (U32 LE), CRC (U32 LE), UpdateFlags (U32 LE)] * count`
+     */
+    fun parseObjectUpdateCached(buf: ByteBuffer): DecodedObjectUpdateCached? {
+        if (buf.remaining() < 11) return null
+        buf.order(ByteOrder.LITTLE_ENDIAN)
+        val regionHandle = buf.long
+        val timeDilation = buf.short.toInt() and 0xFFFF
+        val count = buf.get().toInt() and 0xFF
+        val entries = ArrayList<CachedObjectCheckEntry>(count)
+        repeat(count) {
+            if (buf.remaining() < 12) return null
+            val localId = buf.int
+            val crc = buf.int
+            val updateFlags = buf.int
+            entries.add(CachedObjectCheckEntry(localId = localId, crc = crc, updateFlags = updateFlags))
+        }
+        return DecodedObjectUpdateCached(
+            regionHandle = regionHandle,
+            timeDilation = timeDilation,
+            objects = entries
     data class ParsedParcelProperties(
         val requestResult: Int,
         val sequenceId: Int,
@@ -1027,19 +1084,12 @@ object LludpPackets {
 
     data class ParsedSoundTrigger(
         val soundId: UUID,
-        val ownerId: UUID,
         val objectId: UUID,
         val parentId: UUID,
         val handle: Long,
         val position: Vec3,
-        val gain: Float
-    )
-
-    data class ParsedAttachedSound(
-        val soundId: UUID,
-        val objectId: UUID,
-        val ownerId: UUID,
         val gain: Float,
+    data class ParsedAttachedSound(
         val flags: Int
     ) {
         val isLoop: Boolean get() = (flags and SOUND_LOOP) != 0
@@ -1049,40 +1099,24 @@ object LludpPackets {
         val isSyncPending: Boolean get() = (flags and SOUND_SYNC_PENDING) != 0
         val isPlayOnce: Boolean get() = !isLoop
         val isStopSound: Boolean get() = soundId == UUID(0L, 0L)
-    }
-
     data class ParsedAttachedSoundGainChange(
-        val objectId: UUID,
-        val gain: Float
-    )
-
     data class ParsedPreloadSoundEntry(
-        val objectId: UUID,
-        val ownerId: UUID,
-        val soundId: UUID
-    )
-
-    /**
      * Decodes a canonical Second Life `ParcelProperties` (High 23, Zerocoded) payload,
      * extracting `LocalID`, parcel `Name`, `Desc`, `MusicURL`, and `MediaURL`.
-     */
     fun parseParcelProperties(buf: ByteBuffer): ParsedParcelProperties? {
         if (buf.remaining() < 84) return null
         val requestResult = buf.int
         val sequenceId = buf.int
         val snapSelection = buf.get().toInt() != 0
         buf.position(buf.position() + 12) // SelfCount, OtherCount, PublicCount (3 * S32)
-        val localId = buf.int
         val ownerId = readUuid(buf)
         val isGroupOwned = buf.get().toInt() != 0
         buf.position(buf.position() + 16) // AuctionID, ClaimDate, ClaimPrice, RentPrice (4 * 4B)
         val aabbMin = Vec3(buf.float, buf.float, buf.float)
         val aabbMax = Vec3(buf.float, buf.float, buf.float)
-
         val bitmapLen = buf.short.toInt() and 0xFFFF
         if (buf.remaining() < bitmapLen + 53) return null
         buf.position(buf.position() + bitmapLen)
-
         val area = buf.int
         buf.get() // Status (U8)
         buf.position(buf.position() + 32) // 8 * S32 prim counts
@@ -1090,26 +1124,15 @@ object LludpPackets {
         buf.int // OtherCleanTime
         val parcelFlags = buf.int
         buf.int // SalePrice
-
         if (buf.remaining() < 1) return null
         val nameLen = buf.get().toInt() and 0xFF
         val name = readCString(buf, nameLen)
-
         val desc = if (buf.remaining() >= 1) {
             val len = buf.get().toInt() and 0xFF
             readCString(buf, len)
         } else ""
-
         val musicUrl = if (buf.remaining() >= 1) {
-            val len = buf.get().toInt() and 0xFF
-            readCString(buf, len)
-        } else ""
-
         val mediaUrl = if (buf.remaining() >= 1) {
-            val len = buf.get().toInt() and 0xFF
-            readCString(buf, len)
-        } else ""
-
         return ParsedParcelProperties(
             requestResult = requestResult,
             sequenceId = sequenceId,
@@ -1129,8 +1152,119 @@ object LludpPackets {
     }
 
     /**
-     * Decodes a Second Life `SoundTrigger` (High 29, Unencoded) 88-byte payload.
+     * Builds an unencoded `ObjectUpdateCached` (`High 14` = `0x0E`) message body.
      */
+    fun buildObjectUpdateCached(
+        regionHandle: Long,
+        timeDilation: Int,
+        objects: List<CachedObjectCheckEntry>
+    ): ByteArray {
+        val capped = objects.take(255)
+        val buf = ByteBuffer.allocate(8 + 2 + 1 + capped.size * 12).order(ByteOrder.LITTLE_ENDIAN)
+        buf.putLong(regionHandle)
+        buf.putShort((timeDilation and 0xFFFF).toShort())
+        buf.put(capped.size.toByte())
+        for (entry in capped) {
+            buf.putInt(entry.localId)
+            buf.putInt(entry.crc)
+            buf.putInt(entry.updateFlags)
+        }
+        return buf.array()
+    }
+
+    /**
+     * Frames an `Unencoded` (`FLAG_ZEROCODED` cleared) `ObjectUpdateCached` (`High 14` = `0x0E`) UDP packet
+     * per `indra/llmessage/message_template.msg`.
+     */
+    fun frameObjectUpdateCachedPacket(
+        sequenceNumber: Int,
+        regionHandle: Long,
+        timeDilation: Int,
+        objects: List<CachedObjectCheckEntry>,
+        acks: List<Int> = emptyList(),
+        reliable: Boolean = false
+    ): ByteArray {
+        val body = buildObjectUpdateCached(regionHandle, timeDilation, objects)
+        return framePacket(
+            sequenceNumber = sequenceNumber,
+            reliable = reliable,
+            messageId = MSG_OBJECT_UPDATE_CACHED,
+            body = body,
+            acks = acks,
+            useZeroCoding = false,
+            forceZeroCoding = false
+        )
+    }
+
+    /**
+     * Builds `RequestMultipleObjects` (`Medium 3` = `0xFF03`, `NotTrusted`, `Zerocoded`) message body:
+     * - `AgentData Single`: `AgentID` (16B UUID), `SessionID` (16B UUID)
+     * - `ObjectData Variable` (U8 count, max 255): `[CacheMissType (U8), ID (U32 LE)] * count`
+     */
+    fun buildRequestMultipleObjects(
+        agentId: UUID,
+        sessionId: UUID,
+        misses: List<ObjectCacheMissRequest>
+    ): ByteArray {
+        val capped = misses.take(255)
+        val buf = ByteBuffer.allocate(16 + 16 + 1 + capped.size * 5).order(ByteOrder.LITTLE_ENDIAN)
+        putUuid(buf, agentId)
+        putUuid(buf, sessionId)
+        buf.put(capped.size.toByte())
+        for (miss in capped) {
+            buf.put((miss.cacheMissType and 0xFF).toByte())
+            buf.putInt(miss.localId)
+        }
+        return buf.array()
+    }
+
+    /**
+     * Frames a complete reliable + `Zerocoded` (`FLAG_ZEROCODED = 0x80`) `RequestMultipleObjects` (`0xFF03`) UDP packet.
+     */
+    fun frameRequestMultipleObjectsPacket(
+        sequenceNumber: Int,
+        agentId: UUID,
+        sessionId: UUID,
+        misses: List<ObjectCacheMissRequest>,
+        acks: List<Int> = emptyList(),
+        reliable: Boolean = true
+    ): ByteArray {
+        val body = buildRequestMultipleObjects(agentId, sessionId, misses)
+        return framePacket(
+            sequenceNumber = sequenceNumber,
+            reliable = reliable,
+            messageId = MSG_REQUEST_MULTIPLE_OBJECTS,
+            body = body,
+            acks = acks,
+            useZeroCoding = true,
+            forceZeroCoding = true
+        )
+    }
+
+    /**
+     * Decodes a `RequestMultipleObjects` (`0xFF03`) payload (after `decodePacket` zero-decoding).
+     */
+    fun parseRequestMultipleObjects(buf: ByteBuffer): DecodedRequestMultipleObjects? {
+        if (buf.remaining() < 33) return null
+        buf.order(ByteOrder.LITTLE_ENDIAN)
+        val agentId = readUuid(buf)
+        val sessionId = readUuid(buf)
+        val count = buf.get().toInt() and 0xFF
+        val requests = ArrayList<ObjectCacheMissRequest>(count)
+        repeat(count) {
+            if (buf.remaining() < 5) return null
+            val missType = buf.get().toInt() and 0xFF
+            val localId = buf.int
+            requests.add(ObjectCacheMissRequest(localId = localId, cacheMissType = missType))
+        }
+        return DecodedRequestMultipleObjects(
+            agentId = agentId,
+            sessionId = sessionId,
+            requests = requests
+        )
+    }
+
+     * Decodes a Second Life `SoundTrigger` (High 29, Unencoded) 88-byte payload.
     fun parseSoundTrigger(buf: ByteBuffer): ParsedSoundTrigger? {
         if (buf.remaining() < 88) return null
         val soundId = readUuid(buf)
@@ -1147,66 +1281,26 @@ object LludpPackets {
             parentId = parentId,
             handle = handle,
             position = pos,
-            gain = gain
-        )
-    }
-
-    /**
+            gain = gain,
      * Decodes a Second Life `AttachedSound` (Medium 13 / 0xFF0D, Unencoded) 53-byte payload.
-     */
     fun parseAttachedSound(buf: ByteBuffer): ParsedAttachedSound? {
         if (buf.remaining() < 53) return null
-        val soundId = readUuid(buf)
-        val objectId = readUuid(buf)
-        val ownerId = readUuid(buf)
-        val gain = buf.float
         val flags = buf.get().toInt() and 0xFF
         return ParsedAttachedSound(
-            soundId = soundId,
-            objectId = objectId,
-            ownerId = ownerId,
-            gain = gain,
-            flags = flags
-        )
-    }
-
-    /**
+            flags = flags,
      * Decodes a Second Life `AttachedSoundGainChange` (Medium 14 / 0xFF0E, Unencoded) 20-byte payload.
-     */
     fun parseAttachedSoundGainChange(buf: ByteBuffer): ParsedAttachedSoundGainChange? {
         if (buf.remaining() < 20) return null
-        val objectId = readUuid(buf)
-        val gain = buf.float
         return ParsedAttachedSoundGainChange(
-            objectId = objectId,
-            gain = gain
-        )
-    }
-
-    /**
      * Decodes a Second Life `PreloadSound` (Medium 15 / 0xFF0F, Unencoded) variable payload.
-     */
     fun parsePreloadSound(buf: ByteBuffer): List<ParsedPreloadSoundEntry> {
         if (buf.remaining() < 1) return emptyList()
-        val count = buf.get().toInt() and 0xFF
         if (count == 0) return emptyList()
         val entries = ArrayList<ParsedPreloadSoundEntry>(count)
-        repeat(count) {
             if (buf.remaining() < 48) return entries
-            val objectId = readUuid(buf)
-            val ownerId = readUuid(buf)
-            val soundId = readUuid(buf)
             entries += ParsedPreloadSoundEntry(
-                objectId = objectId,
-                ownerId = ownerId,
-                soundId = soundId
-            )
-        }
         return entries
-    }
-
     // --- Sound & Parcel Builders (for protocol round-trip verification & simulation) ---
-
     fun buildParcelProperties(
         localId: Int,
         name: String,
@@ -1221,16 +1315,13 @@ object LludpPackets {
         sequenceId: Int = 1,
         requestResult: Int = 0,
         bitmap: ByteArray = ByteArray(8)
-    ): ByteArray {
         fun var1Bytes(s: String): ByteArray {
             val utf8 = (s + "\u0000").toByteArray(Charsets.UTF_8)
             return if (utf8.size <= 255) utf8 else utf8.copyOf(255).also { it[254] = 0 }
-        }
         val nameB = var1Bytes(name)
         val descB = var1Bytes(desc)
         val musicB = var1Bytes(musicUrl)
         val mediaB = var1Bytes(mediaUrl)
-
         val totalSize = 84 + bitmap.size + 53 +
             1 + nameB.size +
             1 + descB.size +
@@ -1260,9 +1351,6 @@ object LludpPackets {
         buf.put(descB.size.toByte()); buf.put(descB)
         buf.put(musicB.size.toByte()); buf.put(musicB)
         buf.put(mediaB.size.toByte()); buf.put(mediaB)
-        return buf.array()
-    }
-
     fun buildSoundTrigger(
         soundId: UUID,
         ownerId: UUID,
@@ -1270,50 +1358,23 @@ object LludpPackets {
         parentId: UUID = UUID(0L, 0L),
         handle: Long = 0L,
         position: Vec3,
-        gain: Float
-    ): ByteArray {
+        gain: Float,
         val buf = ByteBuffer.allocate(88).order(ByteOrder.LITTLE_ENDIAN)
         putUuid(buf, soundId)
-        putUuid(buf, ownerId)
         putUuid(buf, objectId)
         putUuid(buf, parentId)
         buf.putLong(handle)
         putVec3(buf, position)
         buf.putFloat(gain)
-        return buf.array()
-    }
-
     fun buildAttachedSound(
-        soundId: UUID,
-        objectId: UUID,
-        ownerId: UUID,
-        gain: Float,
         flags: Int
-    ): ByteArray {
         val buf = ByteBuffer.allocate(53).order(ByteOrder.LITTLE_ENDIAN)
-        putUuid(buf, soundId)
-        putUuid(buf, objectId)
-        putUuid(buf, ownerId)
-        buf.putFloat(gain)
         buf.put((flags and 0xFF).toByte())
-        return buf.array()
-    }
-
     fun buildAttachedSoundGainChange(
-        objectId: UUID,
-        gain: Float
-    ): ByteArray {
         val buf = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
-        putUuid(buf, objectId)
-        buf.putFloat(gain)
-        return buf.array()
-    }
-
     fun buildPreloadSound(entries: List<ParsedPreloadSoundEntry>): ByteArray {
         val capped = entries.take(255)
         val buf = ByteBuffer.allocate(1 + capped.size * 48).order(ByteOrder.LITTLE_ENDIAN)
-        buf.put(capped.size.toByte())
-        for (entry in capped) {
             putUuid(buf, entry.objectId)
             putUuid(buf, entry.ownerId)
             putUuid(buf, entry.soundId)
@@ -1334,9 +1395,7 @@ object LludpPackets {
     fun parseAvatarAnimation(buf: ByteBuffer): ParsedAvatarAnimation? {
         if (buf.remaining() < 17) return null
         val prevOrder = buf.order()
-        buf.order(ByteOrder.LITTLE_ENDIAN)
         return try {
-            val agentId = readUuid(buf)
             val animCount = (buf.get().toInt() and 0xFF).coerceAtMost(64)
             val entries = ArrayList<AvatarAnimationEntry>(animCount)
             repeat(animCount) {
@@ -1351,19 +1410,16 @@ object LludpPackets {
                     if (buf.remaining() < 16) return@repeat
                     sources.add(readUuid(buf))
             ParsedAvatarAnimation(
-                agentId = agentId,
                 animations = entries,
                 sourceObjectIds = sources
         } finally {
             buf.order(prevOrder)
     fun buildAvatarAnimationPayload(
-        agentId: UUID,
         animations: List<AvatarAnimationEntry>,
         sourceObjectIds: List<UUID> = emptyList()
         val cappedAnims = animations.take(64)
         val cappedSources = sourceObjectIds.take(64)
         val totalSize = 16 + 1 + cappedAnims.size * 20 + 1 + cappedSources.size * 16 + 1
-        putUuid(buf, agentId)
         buf.put(cappedAnims.size.toByte())
         for (entry in cappedAnims) {
             putUuid(buf, entry.animId)
@@ -1382,16 +1438,11 @@ object LludpPackets {
             ParsedObjectAnimation(
     fun buildObjectAnimationPayload(
         val totalSize = 16 + 1 + cappedAnims.size * 20
-        }
-        return buf.array()
-    }
-
     fun isMessageZeroCoded(messageId: Int): Boolean =
         ScriptAndEconomyProtocol.isMessageZeroCoded(messageId)
     fun parseScriptQuestion(buf: ByteBuffer): ScriptAndEconomyProtocol.ParsedScriptQuestion? =
         ScriptAndEconomyProtocol.parseScriptQuestion(buf)
     fun buildScriptAnswerYes(
-        sessionId: UUID,
         taskId: UUID,
         itemId: UUID,
         questions: Int
@@ -1416,12 +1467,10 @@ object LludpPackets {
         aggregatePermInventory: Int = 0,
         description: String = ""
     ): ByteArray = ScriptAndEconomyProtocol.buildMoneyTransferRequest(
-        sessionId = sessionId,
         sourceId = sourceId,
         destId = destId,
         amount = amount,
         transactionType = transactionType,
-        flags = flags,
         aggregatePermNextOwner = aggregatePermNextOwner,
         aggregatePermInventory = aggregatePermInventory,
         description = description
