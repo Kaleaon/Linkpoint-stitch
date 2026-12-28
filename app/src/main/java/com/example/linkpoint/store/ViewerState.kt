@@ -8,9 +8,16 @@ import com.example.linkpoint.designsystem.DockToolId
 import com.example.linkpoint.designsystem.PersonalDesignState
 import com.example.linkpoint.designsystem.TelemetryPosition
 import com.example.linkpoint.protocol.AssetStreamStats
+import com.example.linkpoint.protocol.ChatEmoteFormatter
 import com.example.linkpoint.protocol.ConnectionHealthSnapshot
+import com.example.linkpoint.protocol.LludpPackets.NeighborSimulatorEndpoint
 import com.example.linkpoint.protocol.NetworkDiagnosticReport
 import com.example.linkpoint.protocol.NetworkErrorCategory
+import com.example.linkpoint.protocol.ScriptAndEconomyProtocol
+import com.example.linkpoint.protocol.SimulatorFeatures
+import com.example.linkpoint.protocol.SlAssetType
+import com.example.linkpoint.protocol.SlFolderType
+import com.example.linkpoint.protocol.SlInventoryType
 import com.example.linkpoint.render.RenderSceneSnapshot
 import com.example.linkpoint.rlv.RlvUiSnapshot
 import com.example.linkpoint.scene.AvatarHudSlotState
@@ -79,15 +86,56 @@ data class ChatMessage(
     val channel: Int = 0,
     val isSystem: Boolean = false,
     val isFromHud: Boolean = false,
+    val isEmote: Boolean = !isSystem && !isFromHud && ChatEmoteFormatter.isEmoteMessage(text),
+    val sourceAgentId: UUID? = null,
     val timestampMs: Long = System.currentTimeMillis()
-)
+) {
+    val displayBody: String
+        get() = if (isEmote) ChatEmoteFormatter.analyze(text).displayBody else text
+
+    fun formattedLine(): String =
+        if (isSystem) text else ChatEmoteFormatter.formatLine(speaker, text, isEmote)
+}
 
 data class ImConversation(
     val sessionId: UUID,
     val peerAgentId: UUID,
     val peerName: String,
     val messages: List<ChatMessage> = emptyList(),
-    val unreadCount: Int = 0
+    val unreadCount: Int = 0,
+    val isPeerTyping: Boolean = false
+)
+
+data class FriendEntry(
+    val agentId: UUID,
+    val name: String,
+    val isOnline: Boolean = false,
+    val rightsGiven: Int = 1,
+    val rightsHas: Int = 1
+)
+
+data class GroupChatSession(
+    val sessionId: UUID,
+    val groupName: String,
+    val messages: List<ChatMessage> = emptyList(),
+    val unreadCount: Int = 0,
+    val isJoined: Boolean = true,
+    val isPendingInvite: Boolean = false
+)
+
+data class TeleportOfferPrompt(
+    val fromAgentId: UUID,
+    val fromName: String,
+    val lureId: UUID,
+    val message: String,
+    val isTeleportRequest: Boolean = false
+)
+
+data class FriendshipOfferPrompt(
+    val fromAgentId: UUID,
+    val fromName: String,
+    val sessionId: UUID,
+    val message: String
 )
 
 data class NearbyAvatarInfo(
@@ -106,9 +154,39 @@ data class InventoryEntry(
     val parentId: UUID,
     val name: String,
     val isFolder: Boolean,
-    val assetType: Int, // 0=Texture, 3=Landmark, 6=Object, 7=Notecard, 10=Script, 13=Bodypart, 5=Clothing
+    val assetType: Int, // SlAssetType code for items; folder preferred type code for folders
     val isWorn: Boolean = false,
-    val attachmentPoint: Int = 0
+    val attachmentPoint: Int = 0,
+    val assetId: UUID? = null,
+    val description: String = "",
+    val invType: Int = 0,
+    val flags: Int = 0,
+    val wearableType: Int? = null,
+    val linkedItemId: UUID? = null,
+    val folderType: Int = -1
+) {
+    /** Strictly the category `folder_id` when [isFolder] is true; never conflated with [itemId] or [assetId]. */
+    val folderId: UUID? get() = if (isFolder) id else null
+
+    /** Strictly the inventory `item_id` when [isFolder] is false; never conflated with [folderId] or [assetId]. */
+    val itemId: UUID? get() = if (!isFolder) id else null
+    val slAssetType: SlAssetType
+        get() = if (isFolder) SlAssetType.CATEGORY else SlAssetType.fromCode(assetType)
+    val slInventoryType: SlInventoryType
+        get() = if (isFolder) SlInventoryType.CATEGORY else SlInventoryType.fromCode(invType)
+    val slFolderType: SlFolderType
+        get() = SlFolderType.fromCode(if (folderType != -1) folderType else assetType)
+}
+data class NotecardViewerState(
+    val itemId: UUID,
+    val assetId: UUID?,
+    val title: String,
+    val body: String = "",
+    val isLoading: Boolean = false,
+    val error: String? = null
+)
+data class TexturePreviewState(
+    val textureId: UUID?,
 )
 
 data class MapRegionTile(
@@ -123,7 +201,22 @@ data class ScriptDialogPrompt(
     val objectName: String,
     val message: String,
     val buttons: List<String>,
-    val channel: Int
+    val channel: Int,
+    val isTextBox: Boolean = false,
+    val objectId: UUID? = null,
+    val ownerName: String = ""
+)
+
+data class ScriptPermissionPrompt(
+    val taskId: UUID,
+    val itemId: UUID,
+    val objectName: String,
+    val ownerName: String,
+    val questions: Int,
+    val experienceId: UUID = UUID(0L, 0L),
+    val permissions: List<ScriptAndEconomyProtocol.LslPermissionInfo> =
+        ScriptAndEconomyProtocol.decodePermissionFlags(questions),
+    val hasDebitPermission: Boolean = ScriptAndEconomyProtocol.hasDebitPermission(questions)
 )
 
 /**
@@ -168,12 +261,33 @@ data class ViewerState(
     val localChat: List<ChatMessage> = emptyList(),
     val imConversations: List<ImConversation> = emptyList(),
     val activeImSessionId: UUID? = null,
+    val groupChats: List<GroupChatSession> = emptyList(),
+    val activeGroupSessionId: UUID? = null,
+    val friends: List<FriendEntry> = emptyList(),
+    val incomingTeleportOffer: TeleportOfferPrompt? = null,
+    val incomingFriendshipOffer: FriendshipOfferPrompt? = null,
+    val mutedAgentIds: Set<UUID> = emptySet(),
     val nearbyAvatars: List<NearbyAvatarInfo> = emptyList(),
     val inventoryEntries: List<InventoryEntry> = emptyList(),
     val expandedFolderIds: Set<UUID> = emptySet(),
+    val currentOutfitFolderId: UUID? = null,
+    val cofVersion: Int = 0,
+    val activeNotecard: NotecardViewerState? = null,
+    val activeTexturePreview: TexturePreviewState? = null,
     val mapRegions: List<MapRegionTile> = emptyList(),
+    val lindenBalance: Int? = null,
+    val simulatorFeatures: SimulatorFeatures? = null,
+    val neighborSimulators: Map<Long, NeighborSimulatorEndpoint> = emptyMap(),
+    val isTeleporting: Boolean = false,
+    val teleportStatusMessage: String? = null,
+    val mapTargetRegion: String = "",
+    val mapTargetX: Int = 128,
+    val mapTargetY: Int = 128,
+    val mapTargetZ: Int = 25,
+    val mapTargetRevision: Int = 0,
     val scriptDialog: ScriptDialogPrompt? = null,
     val activeNotecardPreview: Pair<String, String>? = null,
+    val scriptQuestion: ScriptPermissionPrompt? = null,
     val toastMessage: String? = null
 )
 

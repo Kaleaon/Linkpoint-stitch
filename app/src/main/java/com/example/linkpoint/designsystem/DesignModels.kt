@@ -72,6 +72,7 @@ data class PersonalDesignState(
     val drawDistance: Float = 128f,
     val environmentPreset: EnvironmentPreset = EnvironmentPreset.TWILIGHT,
     val rlvaEnabled: Boolean = false
+    val environmentPreset: EnvironmentPreset = EnvironmentPreset.AUTO_REGION_EEP
 )
 
 data class DesignStarterPreset(
