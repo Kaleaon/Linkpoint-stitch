@@ -182,6 +182,7 @@ class LinkpointGlRenderer(
         val uHazeDensity: Int,
         val uColor: Int,
         val uFullbright: Int,
+        val uGlow: Int,
         val uSelectedPulse: Int,
         val uMaterialParams: Int,
         val uAlphaParams: Int,
@@ -264,6 +265,8 @@ class LinkpointGlRenderer(
     private lateinit var sphereMesh: GpuMeshBuffer
     private lateinit var torusMesh: GpuMeshBuffer
     private lateinit var prismMesh: GpuMeshBuffer
+    private lateinit var tubeMesh: GpuMeshBuffer
+    private lateinit var ringMesh: GpuMeshBuffer
     private lateinit var avatarLowerMesh: GpuMeshBuffer
     private lateinit var avatarUpperMesh: GpuMeshBuffer
     private lateinit var avatarHeadMesh: GpuMeshBuffer
@@ -412,6 +415,8 @@ class LinkpointGlRenderer(
         sphereMesh = uploadMeshDataToGpu(PrimMeshGenerator.buildUnitSphere())
         torusMesh = uploadMeshDataToGpu(PrimMeshGenerator.buildUnitTorus())
         prismMesh = uploadMeshDataToGpu(PrimMeshGenerator.buildUnitPrism())
+        tubeMesh = uploadMeshDataToGpu(PrimMeshGenerator.buildUnitTube())
+        ringMesh = uploadMeshDataToGpu(PrimMeshGenerator.buildUnitRing())
         avatarLowerMesh = uploadMeshDataToGpu(PrimMeshGenerator.buildAvatarLowerMesh())
         avatarUpperMesh = uploadMeshDataToGpu(PrimMeshGenerator.buildAvatarUpperMesh())
         avatarHeadMesh = uploadMeshDataToGpu(PrimMeshGenerator.buildAvatarHeadMesh())
@@ -513,6 +518,7 @@ class LinkpointGlRenderer(
             uHazeDensity = GLES30.glGetUniformLocation(primProgram, "uHazeDensity"),
             uColor = GLES30.glGetUniformLocation(primProgram, "uColor"),
             uFullbright = GLES30.glGetUniformLocation(primProgram, "uFullbright"),
+            uGlow = GLES30.glGetUniformLocation(primProgram, "uGlow"),
             uSelectedPulse = GLES30.glGetUniformLocation(primProgram, "uSelectedPulse"),
             uMaterialParams = GLES30.glGetUniformLocation(primProgram, "uMaterialParams"),
             uAlphaParams = GLES30.glGetUniformLocation(primProgram, "uAlphaParams"),
@@ -1218,6 +1224,8 @@ class LinkpointGlRenderer(
             GLES30.glUniformMatrix4fv(primLocs.uMvp, 1, false, mvpMatrix, 0)
             GLES30.glUniformMatrix4fv(primLocs.uModel, 1, false, modelMatrix, 0)
             GLES30.glUniformMatrix3fv(primLocs.uNormalMat, 1, false, normalMatrix3, 0)
+            GLES30.glUniform1f(primLocs.uFullbright, if (obj.isFullbright) 1f else 0f)
+            GLES30.glUniform1f(primLocs.uGlow, obj.glow.coerceIn(0f, 1f))
             val pulse = if (snapshot.selectedLocalId == obj.localId) 0.55f + 0.45f * sin(timeSec * 5f) else 0f
             GLES30.glUniform1f(primLocs.uSelectedPulse, pulse)
             applyPbrMaterialUniforms(obj.pbrChannelTransforms)
@@ -1273,6 +1281,8 @@ class LinkpointGlRenderer(
                     PrimShape.SPHERE -> sphereMesh
                     PrimShape.TORUS -> torusMesh
                     PrimShape.PRISM -> prismMesh
+                    PrimShape.TUBE -> tubeMesh
+                    PrimShape.RING -> ringMesh
                     PrimShape.AVATAR -> continue
                 }
                 bindTextureCached(baseTex, primLocs.uUseTex)
@@ -1381,6 +1391,8 @@ class LinkpointGlRenderer(
                 GLES30.glUniformMatrix4fv(primLocs.uModel, 1, false, modelMatrix, 0)
                 GLES30.glUniformMatrix3fv(primLocs.uNormalMat, 1, false, normalMatrix3, 0)
                 GLES30.glUniform4f(primLocs.uColor, tint.r, tint.g, tint.b, tint.a)
+                GLES30.glUniform1f(primLocs.uFullbright, 0f)
+                GLES30.glUniform1f(primLocs.uGlow, 0f)
                 uploadMaterialUniforms(AVATAR_CLASSIC_MATERIAL, objectFullbright = false)
                 GLES30.glUniform1f(primLocs.uSelectedPulse, avPulse)
                 drawGpuMesh(primLocs.aPos, primLocs.aNormal, primLocs.aUv, mesh)
@@ -1456,6 +1468,8 @@ class LinkpointGlRenderer(
                 GLES30.glUniformMatrix4fv(primLocs.uMvp, 1, false, mvpMatrix, 0)
                 GLES30.glUniformMatrix4fv(primLocs.uModel, 1, false, modelMatrix, 0)
                 GLES30.glUniformMatrix3fv(primLocs.uNormalMat, 1, false, normalMatrix3, 0)
+                GLES30.glUniform1f(primLocs.uFullbright, if (att.isFullbright) 1f else 0f)
+                GLES30.glUniform1f(primLocs.uGlow, att.glow.coerceIn(0f, 1f))
                 GLES30.glUniform1f(primLocs.uSelectedPulse, avPulse * 0.5f)
                 applyPbrMaterialUniforms(att.pbrChannelTransforms)
 
@@ -1485,6 +1499,8 @@ class LinkpointGlRenderer(
                         PrimShape.CYLINDER -> cylinderMesh
                         PrimShape.TORUS -> torusMesh
                         PrimShape.PRISM -> prismMesh
+                        PrimShape.TUBE -> tubeMesh
+                        PrimShape.RING -> ringMesh
                         else -> boxMesh
                     }
                     bindTextureCached(att.defaultTextureId, primLocs.uUseTex)
@@ -1547,6 +1563,8 @@ class LinkpointGlRenderer(
                 GLES30.glUniformMatrix4fv(primLocs.uModel, 1, false, modelMatrix, 0)
                 GLES30.glUniformMatrix3fv(primLocs.uNormalMat, 1, false, normalMatrix3, 0)
                 GLES30.glUniform4f(primLocs.uColor, 0.22f, 0.83f, 0.98f, 0.65f)
+                GLES30.glUniform1f(primLocs.uFullbright, 1f)
+                GLES30.glUniform1f(primLocs.uGlow, 0.35f)
                 uploadMaterialUniforms(EMISSIVE_FX_MATERIAL, objectFullbright = true)
                 GLES30.glUniform1f(primLocs.uSelectedPulse, 0f)
                 drawGpuMesh(primLocs.aPos, primLocs.aNormal, primLocs.aUv, torusMesh)
@@ -2185,6 +2203,7 @@ class LinkpointGlRenderer(
             uniform float uAmbient;
             uniform vec4 uColor;
             uniform float uFullbright;
+            uniform float uGlow;
             uniform float uSelectedPulse;
             uniform sampler2D uTex;
             uniform float uUseTex;
@@ -2259,6 +2278,7 @@ class LinkpointGlRenderer(
 
                 vec3 lit = baseCol.rgb * (uAmbient * hemi * occlusion + backFill * occlusion + diff * uSunColor * (0.85 - metallic * 0.35)) + uSunColor * spec;
                 lit = mix(lit, baseCol.rgb * 1.12, uFullbright);
+                lit += baseCol.rgb * (uGlow * 0.85);
 
                 if (uUseEmissiveTex > 0.5) {
                     vec2 emUv = transformChannelUv(vUv, uEmissiveUvTr, uEmissiveUvRot);

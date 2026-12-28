@@ -205,6 +205,14 @@ data class ParsedTextureEntry(
     val faceTextures: Map<Int, UUID> = emptyMap(),
     val defaultColor: ColorRgba = ColorRgba(0.84f, 0.86f, 0.90f, 1f),
     val faceColors: Map<Int, ColorRgba> = emptyMap(),
+    val defaultFullbright: Boolean = false,
+    val faceFullbright: Map<Int, Boolean> = emptyMap(),
+    val defaultGlow: Float = 0f,
+    val faceGlows: Map<Int, Float> = emptyMap(),
+    val defaultRepeatU: Float = 1f,
+    val faceRepeatU: Map<Int, Float> = emptyMap(),
+    val defaultRepeatV: Float = 1f,
+    val faceRepeatV: Map<Int, Float> = emptyMap()
     val defaultMaterial: FaceMaterialParams = FaceMaterialParams(),
     val faceMaterials: Map<Int, FaceMaterialParams> = emptyMap()
 ) {
@@ -213,6 +221,10 @@ data class ParsedTextureEntry(
     fun textureForFace(faceIndex: Int): UUID? = faceTextures[faceIndex] ?: defaultTextureId
     fun textureForAvatarChannel(channel: AvatarTextureIndex): UUID? = faceTextures[channel.index] ?: defaultTextureId
     fun colorForFace(faceIndex: Int): ColorRgba = faceColors[faceIndex] ?: defaultColor
+    fun fullbrightForFace(faceIndex: Int): Boolean = faceFullbright[faceIndex] ?: defaultFullbright
+    fun glowForFace(faceIndex: Int): Float = faceGlows[faceIndex] ?: defaultGlow
+    fun repeatUForFace(faceIndex: Int): Float = faceRepeatU[faceIndex] ?: defaultRepeatU
+    fun repeatVForFace(faceIndex: Int): Float = faceRepeatV[faceIndex] ?: defaultRepeatV
     fun materialForFace(faceIndex: Int): FaceMaterialParams = faceMaterials[faceIndex] ?: defaultMaterial
 }
 
@@ -349,85 +361,124 @@ object SlBinaryParsers {
                 }
             }
 
+            var defaultRepeatU = 1f
+            val faceRepeatU = LinkedHashMap<Int, Float>()
+            var defaultRepeatV = 1f
+            val faceRepeatV = LinkedHashMap<Int, Float>()
+            var defaultFullbright = false
+            val faceFullbright = LinkedHashMap<Int, Boolean>()
+            var defaultGlow = 0f
+            val faceGlows = LinkedHashMap<Int, Float>()
+
+            fun readFloatFieldBlock(targetMap: MutableMap<Int, Float>): Float? {
+                if (buf.remaining() < 4) return null
+                val defVal = buf.float
+                while (buf.hasRemaining()) {
+                    val faceBits = readFaceBitfield(buf)
+                    if (faceBits == 0L) return defVal
+                    if (buf.remaining() < 4) return null
+                    val fVal = buf.float
+                    for (bit in 0 until 32) {
+                        if ((faceBits and (1L shl bit)) != 0L) {
+                            targetMap[bit] = fVal
+                        }
+                    }
+                }
+                return null
+            }
+
+            fun skipFieldBlock(valueBytes: Int): Boolean {
+                if (buf.remaining() < valueBytes) return false
+                buf.position(buf.position() + valueBytes)
+                while (buf.hasRemaining()) {
+                    val faceBits = readFaceBitfield(buf)
+                    if (faceBits == 0L) return true
+                    if (buf.remaining() < valueBytes) return false
+                    buf.position(buf.position() + valueBytes)
+                }
+                return false
+            }
+
+            val parsedRepU = readFloatFieldBlock(faceRepeatU)
+            if (parsedRepU != null) {
+                defaultRepeatU = parsedRepU
+                val parsedRepV = readFloatFieldBlock(faceRepeatV)
+                if (parsedRepV != null) {
+                    defaultRepeatV = parsedRepV
+                    // Skip OffsetU (2B), OffsetV (2B), Rotation (2B) blocks when present
+                    if (skipFieldBlock(2) && skipFieldBlock(2) && skipFieldBlock(2) && buf.remaining() >= 1) {
+                        // Material byte: bit 0x20 (TEM_FULLBRIGHT_MASK) indicates Fullbright
+                        val matByte = buf.get().toInt() and 0xFF
+                        defaultFullbright = (matByte and 0x20) != 0
+                        var matTerminated = false
+                        while (buf.hasRemaining()) {
+                            val faceBits = readFaceBitfield(buf)
+                            if (faceBits == 0L) {
+                                matTerminated = true
+                                break
+                            }
+                            if (buf.remaining() < 1) break
+                            val fMat = buf.get().toInt() and 0xFF
+                            val fb = (fMat and 0x20) != 0
+                            for (bit in 0 until 32) {
+                                if ((faceBits and (1L shl bit)) != 0L) {
+                                    faceFullbright[bit] = fb
+                                }
+                            }
+                        }
+                        // Media byte block (1B) -> Glow byte block (1B, 0..255 -> 0f..1f)
+                        if (matTerminated && skipFieldBlock(1) && buf.remaining() >= 1) {
+                            defaultGlow = ((buf.get().toInt() and 0xFF) / 255f).coerceIn(0f, 1f)
+                            while (buf.hasRemaining()) {
+                                val faceBits = readFaceBitfield(buf)
+                                if (faceBits == 0L) break
+                                if (buf.remaining() < 1) break
+                                val fg = ((buf.get().toInt() and 0xFF) / 255f).coerceIn(0f, 1f)
+                                for (bit in 0 until 32) {
+                                    if ((faceBits and (1L shl bit)) != 0L) {
+                                        faceGlows[bit] = fg
+                                    }
+                                }
             // 3..7. UV Transforms: RepeatU (4B), RepeatV (4B), OffsetU (2B), OffsetV (2B), Rotation (2B)
             val hasFullUvBlock = skipTeFieldBlock(buf, 4) &&
                 skipTeFieldBlock(buf, 4) &&
                 skipTeFieldBlock(buf, 2) &&
-                skipTeFieldBlock(buf, 2) &&
                 skipTeFieldBlock(buf, 2)
-
             var defaultBumpByte = 0
             val faceBumpBytes = HashMap<Int, Int>()
             var defaultMediaByte = 0
             val faceMediaBytes = HashMap<Int, Int>()
-            var defaultGlow = 0f
             val faceGlows = HashMap<Int, Float>()
             var defaultMaterialId: UUID? = null
             val faceMaterialIds = HashMap<Int, UUID>()
-
             if (hasFullUvBlock && buf.hasRemaining()) {
                 // 8. BumpShinyFullbright (1B U8: bits 0..4 bump, bit 5 fullbright, bits 6..7 shiny)
                 defaultBumpByte = buf.get().toInt() and 0xFF
                 var bumpTerminated = false
-                while (buf.hasRemaining()) {
-                    val faceBits = readFaceBitfield(buf)
-                    if (faceBits == 0L) {
                         bumpTerminated = true
-                        break
-                    }
                     if (!buf.hasRemaining()) break
                     val b = buf.get().toInt() and 0xFF
-                    for (bit in 0 until 32) {
                         if ((faceBits and (1L shl bit)) != 0L) faceBumpBytes[bit] = b
-                    }
-                }
-
                 // 9. MediaFlags / TexGen (+ optional extended alpha-mode bits) (1B U8)
                 var mediaTerminated = false
                 if (bumpTerminated && buf.hasRemaining()) {
                     defaultMediaByte = buf.get().toInt() and 0xFF
-                    while (buf.hasRemaining()) {
-                        val faceBits = readFaceBitfield(buf)
-                        if (faceBits == 0L) {
                             mediaTerminated = true
-                            break
-                        }
-                        if (!buf.hasRemaining()) break
                         val m = buf.get().toInt() and 0xFF
-                        for (bit in 0 until 32) {
                             if ((faceBits and (1L shl bit)) != 0L) faceMediaBytes[bit] = m
-                        }
-                    }
-                }
-
                 // 10. Glow (1B U8 -> 0.0..1.0)
                 var glowTerminated = false
                 if (mediaTerminated && buf.hasRemaining()) {
                     defaultGlow = (buf.get().toInt() and 0xFF) / 255f
-                    while (buf.hasRemaining()) {
-                        val faceBits = readFaceBitfield(buf)
-                        if (faceBits == 0L) {
                             glowTerminated = true
-                            break
-                        }
-                        if (!buf.hasRemaining()) break
                         val g = (buf.get().toInt() and 0xFF) / 255f
-                        for (bit in 0 until 32) {
                             if ((faceBits and (1L shl bit)) != 0L) faceGlows[bit] = g
-                        }
-                    }
-                }
-
                 // 11. MaterialID (16B UUID)
                 if (glowTerminated && buf.remaining() >= 16) {
                     defaultMaterialId = readUuidBe(buf).takeIf { it != ZERO_UUID }
-                    while (buf.hasRemaining()) {
-                        val faceBits = readFaceBitfield(buf)
-                        if (faceBits == 0L) break
                         if (buf.remaining() < 16) break
                         val matId = readUuidBe(buf).takeIf { it != ZERO_UUID }
                         if (matId != null) {
-                            for (bit in 0 until 32) {
                                 if ((faceBits and (1L shl bit)) != 0L) faceMaterialIds[bit] = matId
                             }
                         }
@@ -481,6 +532,14 @@ object SlBinaryParsers {
                 faceTextures = faceTextures,
                 defaultColor = defaultColor,
                 faceColors = faceColors,
+                defaultFullbright = defaultFullbright,
+                faceFullbright = faceFullbright,
+                defaultGlow = defaultGlow,
+                faceGlows = faceGlows,
+                defaultRepeatU = defaultRepeatU,
+                faceRepeatU = faceRepeatU,
+                defaultRepeatV = defaultRepeatV,
+                faceRepeatV = faceRepeatV
                 defaultMaterial = defaultMat,
                 faceMaterials = faceMats
             )

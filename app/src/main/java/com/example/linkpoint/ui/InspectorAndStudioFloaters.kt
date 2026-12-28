@@ -83,6 +83,11 @@ fun ObjectInspectorContent(
     client: ViewerClient,
     onClose: () -> Unit
 ) {
+    com.example.linkpoint.ui.floaters.PrimBuildEditorContent(
+        state = state,
+        client = client,
+        onClose = onClose
+    ),
     val tokens = LocalLinkpointDesign.current
     val clipboard = LocalClipboardManager.current
     val obj = state.selectedObject
@@ -93,25 +98,18 @@ fun ObjectInspectorContent(
             title = "Object Inspector",
             subtitle = obj?.let { "LocalID #${it.localId} • ${it.shape.name}" } ?: "Tap any 3D prim in the viewport",
             lcarsCode = "05-OBJ",
-            onClose = onClose
-        )
-
         if (obj == null) {
             Text(
                 text = "Tap any 3D primitive in the world viewport to inspect its UUID, shape parameters, coordinates, flags, or trigger scripted touch/sit actions.",
                 style = MaterialTheme.typography.bodySmall.copy(color = tokens.textMuted),
                 modifier = Modifier.padding(vertical = 12.dp)
-            )
             return
-        }
-
+        },
         val shape = RoundedCornerShape(tokens.buttonRadius.coerceAtMost(12.dp))
         val payPrice = state.worldManagement.payPrices[obj.uuid] ?: PayPriceInfo(obj.uuid)
         val quickButtons = payPrice.resolvedQuickButtons()
         var customPayText by remember(obj.uuid, payPrice.effectiveDefaultPrice) {
             mutableStateOf((payPrice.effectiveDefaultPrice ?: 10).toString())
-        }
-
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -119,51 +117,32 @@ fun ObjectInspectorContent(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
                     .clip(shape)
                     .background(tokens.surfaceElevated.copy(alpha = 0.78f))
                     .border(1.dp, tokens.borderHairline, shape)
                     .padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
                         text = obj.name,
                         style = MaterialTheme.typography.titleMedium.copy(color = tokens.textPrimary),
                         modifier = Modifier.weight(1f)
-                    )
                     IconButton(onClick = { clipboard.setText(AnnotatedString(obj.uuid.toString())) }) {
                         Icon(Icons.Default.ContentCopy, contentDescription = "Copy Object UUID", tint = tokens.accentPrimary)
-                    }
-                }
                 if (obj.description.isNotBlank()) {
-                    Text(
                         text = obj.description,
                         style = MaterialTheme.typography.bodySmall.copy(color = tokens.textSecondary)
-                    )
-                }
-                Text(
                     text = "UUID: ${obj.uuid}",
                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = tokens.monoFont, color = tokens.textMuted)
-                )
-                Text(
                     text = "POS: <${"%.2f".format(obj.position.x)}, ${"%.2f".format(obj.position.y)}, ${"%.2f".format(obj.position.z)}>  •  SIZE: <${"%.2f".format(obj.scale.x)}, ${"%.2f".format(obj.scale.y)}, ${"%.2f".format(obj.scale.z)}>",
                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = tokens.monoFont, color = tokens.accentSecondary)
-                )
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     if (obj.isScripted) LinkpointStatusChip("Scripted", tokens.accentTertiary)
                     if (obj.isFullbright) LinkpointStatusChip("Fullbright", tokens.accentPrimary)
                     if (obj.isPhantom) LinkpointStatusChip("Phantom", tokens.textSecondary)
                     if (obj.isHudAttachment) LinkpointStatusChip("HUD Slot ${obj.attachmentPoint}", tokens.statusOnline)
-                }
-            }
-
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 LinkpointActionButton(
                     text = "Touch",
@@ -171,81 +150,38 @@ fun ObjectInspectorContent(
                     onClick = client::touchSelectedObject,
                     primary = true,
                     testTag = "inspector_touch_button",
-                    modifier = Modifier.weight(1f)
-                )
-                LinkpointActionButton(
                     text = if (state.isSitting) "Stand" else "Sit",
                     icon = Icons.Default.Chair,
                     onClick = client::toggleSitOnSelected,
                     primary = false,
                     modifier = Modifier.weight(0.9f)
-                )
-                LinkpointActionButton(
                     text = "Focus",
                     icon = Icons.Default.CenterFocusStrong,
                     onClick = { client.focusCameraOn(obj.position) },
-                    primary = false,
-                    modifier = Modifier.weight(0.9f)
-                )
-            }
-
             // Vendor / Object Quick-Pay (PayPriceReply + MoneyTransferRequest)
             if (quickButtons.isNotEmpty() || payPrice.allowCustomAmount) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(shape)
                         .background(tokens.surfaceElevated.copy(alpha = 0.76f))
-                        .border(1.dp, tokens.borderHairline, shape)
                         .padding(10.dp)
                         .testTag("vendor_quick_pay_panel"),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
                             text = "Vendor Quick-Pay",
                             style = MaterialTheme.typography.labelMedium.copy(
                                 fontWeight = FontWeight.Bold,
                                 color = tokens.textPrimary
-                            )
-                        )
-                        Text(
                             text = "Balance: L$${state.lindenBalance}",
                             style = MaterialTheme.typography.labelSmall.copy(
                                 fontFamily = tokens.monoFont,
                                 color = tokens.statusOnline
-                            )
-                        )
-                    }
-
                     if (quickButtons.isNotEmpty()) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
                                 .horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
                             quickButtons.forEach { amount ->
                                 LinkpointStatusChip(
                                     label = "L$$amount",
                                     color = tokens.accentPrimary,
                                     onClick = { client.payObject(obj.uuid, obj.name, amount) },
                                     modifier = Modifier.testTag("quick_pay_$amount")
-                                )
-                            }
-                        }
-                    }
-
                     if (payPrice.allowCustomAmount) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
                             OutlinedTextField(
                                 value = customPayText,
                                 onValueChange = { customPayText = it.filter { ch -> ch.isDigit() } },
@@ -256,66 +192,30 @@ fun ObjectInspectorContent(
                                     unfocusedTextColor = tokens.textPrimary,
                                     focusedBorderColor = tokens.accentPrimary,
                                     unfocusedBorderColor = tokens.borderHairline
-                                ),
-                                modifier = Modifier
                                     .weight(1f)
                                     .testTag("custom_pay_input")
-                            )
-                            LinkpointActionButton(
                                 text = "Pay L$",
                                 icon = Icons.Default.Payments,
                                 onClick = {
                                     val amt = customPayText.toIntOrNull() ?: 0
                                     client.payObject(obj.uuid, obj.name, amt)
-                                },
-                                primary = true,
                                 testTag = "custom_pay_button"
-                            )
-                        }
-                    }
-                }
-            }
-        }
-                text = "UUID: ${obj.uuid}",
-                style = MaterialTheme.typography.labelSmall.copy(fontFamily = tokens.monoFont, color = tokens.textMuted)
-                text = "POS: <${"%.2f".format(obj.position.x)}, ${"%.2f".format(obj.position.y)}, ${"%.2f".format(obj.position.z)}>  •  SIZE: <${"%.2f".format(obj.scale.x)}, ${"%.2f".format(obj.scale.y)}, ${"%.2f".format(obj.scale.z)}>",
-                style = MaterialTheme.typography.labelSmall.copy(fontFamily = tokens.monoFont, color = tokens.accentSecondary)
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (obj.isScripted) LinkpointStatusChip("Scripted", tokens.accentTertiary)
-                if (obj.isFullbright) LinkpointStatusChip("Fullbright", tokens.accentPrimary)
-                if (obj.isPhantom) LinkpointStatusChip("Phantom", tokens.textSecondary)
-                if (obj.isHudAttachment) LinkpointStatusChip("HUD Slot ${obj.attachmentPoint}", tokens.statusOnline)
                 if (state.rlvSnapshot.editRestricted) LinkpointStatusChip("RLVa @edit=n", tokens.statusWarning)
         Spacer(Modifier.height(10.dp))
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                text = "Touch",
-                icon = Icons.Default.TouchApp,
-                onClick = client::touchSelectedObject,
-                testTag = "inspector_touch_button",
-                modifier = Modifier.weight(1f)
                 text = when {
                     state.isSitting && state.rlvSnapshot.unsitRestricted -> "Stand (Locked)"
                     state.isSitting -> "Stand"
                     else -> "Sit"
                 onClick = { showPayDialog = true },
-                primary = false,
                 testTag = "inspector_pay_button",
         Spacer(Modifier.height(6.dp))
-                text = if (state.isSitting) "Stand" else "Sit",
-                icon = Icons.Default.Chair,
-                onClick = client::toggleSitOnSelected,
-                text = "Focus",
-                icon = Icons.Default.CenterFocusStrong,
-                onClick = { client.focusCameraOn(obj.position) },
         if (showPayDialog) {
             QuickPayModal(
                 recipientName = obj.name,
                 isObjectPayment = true,
                 currentBalance = state.lindenBalance,
-                client = client,
                 onConfirmPayment = { amount, note -> client.payObject(obj, amount, note) },
                 onDismiss = { showPayDialog = false }
-    }
 }
 
 @Composable

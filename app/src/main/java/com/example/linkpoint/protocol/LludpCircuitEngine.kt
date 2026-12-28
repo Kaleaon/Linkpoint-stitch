@@ -1,5 +1,7 @@
 package com.example.linkpoint.protocol
 
+import com.example.linkpoint.build.PrimBuildPackets
+import com.example.linkpoint.scene.ColorRgba
 import com.example.linkpoint.management.DirectoryCategory
 import com.example.linkpoint.management.DirectorySearchResult
 import com.example.linkpoint.management.GroupMembershipInfo
@@ -170,6 +172,7 @@ sealed class SimEvent {
     ) : SimEvent()
     data class UuidNamesResolved(val names: Map<UUID, String>) : SimEvent()
     data class ObjectKilled(val localId: Int) : SimEvent()
+    data class DeRezAckReceived(val transactionId: UUID, val success: Boolean) : SimEvent()
     data class ObjectCacheMissRequested(
         val regionHandle: Long,
         val misses: List<LludpPackets.ObjectCacheMissRequest>,
@@ -1061,6 +1064,10 @@ class LludpCircuitEngine {
             LludpPackets.MSG_LOGOUT_REPLY -> {
                 _events.tryEmit(SimEvent.LoggedOut)
             }
+            LludpPackets.MSG_DEREZ_ACK -> {
+                if (buf.remaining() >= 17) {
+                    val ack = PrimBuildPackets.parseDeRezAckPayload(buf)
+                    _events.tryEmit(SimEvent.DeRezAckReceived(ack.transactionId, ack.success))
             WorldManagementPackets.MSG_DIR_PEOPLE_REPLY -> {
                 val (queryId, results) = WorldManagementPackets.parseDirPeopleReply(buf)
                 _events.tryEmit(SimEvent.DirectoryResultsReceived(queryId, DirectoryCategory.PEOPLE, results))
@@ -1068,62 +1075,40 @@ class LludpCircuitEngine {
             WorldManagementPackets.MSG_DIR_PLACES_REPLY -> {
                 val (queryId, results) = WorldManagementPackets.parseDirPlacesReply(buf)
                 _events.tryEmit(SimEvent.DirectoryResultsReceived(queryId, DirectoryCategory.PLACES, results))
-            }
             WorldManagementPackets.MSG_DIR_GROUPS_REPLY -> {
                 val (queryId, results) = WorldManagementPackets.parseDirGroupsReply(buf)
                 _events.tryEmit(SimEvent.DirectoryResultsReceived(queryId, DirectoryCategory.GROUPS, results))
-            }
             WorldManagementPackets.MSG_DIR_EVENTS_REPLY -> {
                 val (queryId, results) = WorldManagementPackets.parseDirEventsReply(buf)
                 _events.tryEmit(SimEvent.DirectoryResultsReceived(queryId, DirectoryCategory.EVENTS, results))
-            }
             WorldManagementPackets.MSG_AGENT_GROUP_DATA_UPDATE -> {
                 val groups = WorldManagementPackets.parseAgentGroupDataUpdate(buf)
                 if (groups.isNotEmpty()) {
                     _events.tryEmit(SimEvent.AgentGroupsUpdated(groups))
-                }
-            }
             WorldManagementPackets.MSG_GROUP_PROFILE_REPLY -> {
                 WorldManagementPackets.parseGroupProfileReply(buf)?.let {
                     _events.tryEmit(SimEvent.GroupProfileReceived(it))
-                }
-            }
             WorldManagementPackets.MSG_GROUP_TITLES_REPLY -> {
                 val (groupId, titles) = WorldManagementPackets.parseGroupTitlesReply(buf)
                 if (groupId != ZERO_UUID) {
                     _events.tryEmit(SimEvent.GroupTitlesReceived(groupId, titles))
-                }
-            }
             WorldManagementPackets.MSG_GROUP_ROLE_DATA_REPLY -> {
                 val (groupId, roles) = WorldManagementPackets.parseGroupRoleDataReply(buf)
-                if (groupId != ZERO_UUID) {
                     _events.tryEmit(SimEvent.GroupRolesReceived(groupId, roles))
-                }
-            }
             WorldManagementPackets.MSG_GROUP_NOTICES_LIST_REPLY -> {
                 val (groupId, notices) = WorldManagementPackets.parseGroupNoticesListReply(buf)
-                if (groupId != ZERO_UUID) {
                     _events.tryEmit(SimEvent.GroupNoticesListReceived(groupId, notices))
-                }
-            }
             WorldManagementPackets.MSG_PARCEL_INFO_REPLY -> {
                 WorldManagementPackets.parseParcelInfoReply(buf)?.let {
                     _events.tryEmit(SimEvent.ParcelInfoReceived(it))
-                }
-            }
             WorldManagementPackets.MSG_PARCEL_PROPERTIES -> {
                 WorldManagementPackets.parseParcelProperties(buf)?.let {
                     _events.tryEmit(SimEvent.ParcelPropertiesReceived(it))
-                }
-            }
             WorldManagementPackets.MSG_MUTE_LIST_UPDATE -> {
                 WorldManagementPackets.parseMuteListUpdate(buf)?.let { (_, filename) ->
                     _events.tryEmit(SimEvent.MuteListSyncReceived(filename = filename, cached = false))
-                }
-            }
             WorldManagementPackets.MSG_USE_CACHED_MUTE_LIST -> {
                 _events.tryEmit(SimEvent.MuteListSyncReceived(filename = "", cached = true))
-            }
             WorldManagementPackets.MSG_PAY_PRICE_REPLY -> {
                 WorldManagementPackets.parsePayPriceReply(buf)?.let {
                     _events.tryEmit(SimEvent.PayPriceReceived(it))
@@ -1335,6 +1320,29 @@ class LludpCircuitEngine {
                 _events.tryEmit(
                     SimEvent.ObjectUpdated(
                         SceneObject(
+                            localId = localId,
+                            uuid = fullId,
+                            parentId = parentId,
+                            ownerId = ownerId,
+                            name = label,
+                            description = if (extraParams.isMesh) "Streamed SL Mesh" else "Streamed LLUDP Object (PCode=$pCode)",
+                            pCode = pCode,
+                            shape = shape,
+                            position = pos,
+                            rotation = rot,
+                            scale = Vec3(sx, sy, sz),
+                            color = texEntry.defaultColor,
+                            meshAssetId = extraParams.meshAssetId,
+                            isMesh = extraParams.isMesh,
+                            defaultTextureId = texEntry.defaultTextureId,
+                            faceTextures = texEntry.faceTextures,
+                            faceColors = texEntry.faceColors,
+                            isFullbright = texEntry.defaultFullbright,
+                            glow = texEntry.defaultGlow,
+                            isScripted = (updateFlags and 0x00000004) != 0,
+                            isPhysical = (updateFlags and 0x00000001) != 0,
+                            isPhantom = (updateFlags and 0x00000020) != 0,
+                            attachmentPoint = attachmentPoint
                             description = when {
                                 isAnimesh -> "Streamed SL Animesh"
                                 extraParams.isMesh -> "Streamed SL Mesh"
@@ -1511,6 +1519,29 @@ class LludpCircuitEngine {
                     _events.tryEmit(
                         SimEvent.ObjectUpdated(
                             SceneObject(
+                                localId = localId,
+                                uuid = fullId,
+                                parentId = parentId,
+                                ownerId = ownerId,
+                                name = label,
+                                description = if (extraParams.isMesh) "Streamed SL Mesh" else "Compressed LLUDP Object (PCode=$pCode)",
+                                pCode = pCode,
+                                shape = primShapeFromCurves(pCode, pathCurve, profileCurve),
+                                position = pos,
+                                rotation = rot,
+                                scale = Vec3(sx, sy, sz),
+                                color = texEntry.defaultColor,
+                                meshAssetId = extraParams.meshAssetId,
+                                isMesh = extraParams.isMesh,
+                                defaultTextureId = texEntry.defaultTextureId,
+                                faceTextures = texEntry.faceTextures,
+                                faceColors = texEntry.faceColors,
+                                isFullbright = texEntry.defaultFullbright,
+                                glow = texEntry.defaultGlow,
+                                isScripted = (updateFlags and 0x00000004) != 0,
+                                isPhysical = (updateFlags and 0x00000001) != 0,
+                                isPhantom = (updateFlags and 0x00000020) != 0,
+                                attachmentPoint = attachmentPoint
                                 description = when {
                                     isAnimesh -> "Streamed SL Animesh"
                                     extraParams.isMesh -> "Streamed SL Mesh"
@@ -1822,14 +1853,7 @@ class LludpCircuitEngine {
 
     private fun primShapeFromCurves(pCode: Int, pathCurve: Int, profileCurve: Int): PrimShape {
         if (pCode == 47) return PrimShape.AVATAR
-        val prof = profileCurve and 0x0F
-        return when {
-            pathCurve == 32 && prof == 0 -> PrimShape.TORUS
-            pathCurve == 32 && prof == 5 -> PrimShape.SPHERE
-            prof == 0 -> PrimShape.CYLINDER
-            prof == 3 -> PrimShape.PRISM
-            else -> PrimShape.BOX
-        }
+        return PrimBuildPackets.PrimPreset.fromCurves(pathCurve, profileCurve).shape
     }
 
     fun requestUuidNames(uuids: Collection<UUID>) {
@@ -2155,138 +2179,248 @@ class LludpCircuitEngine {
         send(LludpPackets.MSG_DETACH_ATTACHMENT, body, reliable = true)
     }
 
-    // ── Phase 10 World Management Outbound Senders ──────────────────────
+    // --- Phase 7: Prim Build, Transform, Appearance & Linkset Dispatchers ---
 
-    fun sendDirectorySearch(queryId: UUID, queryText: String, category: DirectoryCategory) {
+    fun rezObject(
+        preset: PrimBuildPackets.PrimPreset,
+        rayStart: Vec3,
+        rayEnd: Vec3,
+        scale: Vec3 = preset.defaultScale,
+        rotation: Quat = Quat.IDENTITY,
+        material: PrimBuildPackets.PrimMaterial = PrimBuildPackets.PrimMaterial.WOOD,
+        groupId: UUID = PrimBuildPackets.ZERO_UUID,
+        createSelected: Boolean = true,
+        rayEndIsIntersection: Boolean = false
+    ) {
         if (!running.get()) return
-        if (category == DirectoryCategory.PLACES) {
-            val body = WorldManagementPackets.buildDirPlacesQuery(
-                agentId = agentId,
-                sessionId = sessionId,
-                queryId = queryId,
-                queryText = queryText,
-                queryFlags = category.defaultFlags
-            )
-            send(WorldManagementPackets.MSG_DIR_PLACES_QUERY, body, reliable = true, zeroCode = true)
-        } else {
-            val body = WorldManagementPackets.buildDirFindQuery(
-                agentId = agentId,
-                sessionId = sessionId,
-                queryId = queryId,
-                queryText = queryText,
-                queryFlags = category.defaultFlags
-            )
-            send(WorldManagementPackets.MSG_DIR_FIND_QUERY, body, reliable = true, zeroCode = true)
-        }
-    }
-
-    fun sendActivateGroup(groupId: UUID) {
-        if (!running.get()) return
-        val body = WorldManagementPackets.buildActivateGroup(agentId, sessionId, groupId)
-        send(WorldManagementPackets.MSG_ACTIVATE_GROUP, body, reliable = true, zeroCode = true)
-    }
-
-    fun sendGroupDetailsRequests(groupId: UUID) {
-        if (!running.get()) return
-        send(
-            WorldManagementPackets.MSG_GROUP_PROFILE_REQUEST,
-            WorldManagementPackets.buildGroupProfileRequest(agentId, sessionId, groupId),
-            reliable = true
-        )
-        send(
-            WorldManagementPackets.MSG_GROUP_TITLES_REQUEST,
-            WorldManagementPackets.buildGroupTitlesRequest(agentId, sessionId, groupId),
-            reliable = true
-        )
-        send(
-            WorldManagementPackets.MSG_GROUP_ROLE_DATA_REQUEST,
-            WorldManagementPackets.buildGroupRoleDataRequest(agentId, sessionId, groupId),
-            reliable = true
-        )
-        send(
-            WorldManagementPackets.MSG_GROUP_NOTICES_LIST_REQUEST,
-            WorldManagementPackets.buildGroupNoticesListRequest(agentId, sessionId, groupId),
-            reliable = true,
-            zeroCode = false
-        )
-    }
-
-    fun sendGroupNoticeRequest(groupNoticeId: UUID) {
-        if (!running.get()) return
-        val body = WorldManagementPackets.buildGroupNoticeRequest(agentId, sessionId, groupNoticeId)
-        send(WorldManagementPackets.MSG_GROUP_NOTICE_REQUEST, body, reliable = true, zeroCode = false)
-    }
-
-    fun sendGroupTitleUpdate(groupId: UUID, titleRoleId: UUID) {
-        if (!running.get()) return
-        val body = WorldManagementPackets.buildGroupTitleUpdate(agentId, sessionId, groupId, titleRoleId)
-        send(WorldManagementPackets.MSG_GROUP_TITLE_UPDATE, body, reliable = true)
-    }
-
-    fun sendGroupNotice(groupId: UUID, fromAgentName: String, subject: String, message: String) {
-        if (!running.get()) return
-        val body = WorldManagementPackets.buildGroupNoticePacket(
+        val flags = if (createSelected) PrimBuildPackets.ADD_FLAG_CREATE_SELECTED else 0
+        val body = PrimBuildPackets.buildObjectAddBody(
             agentId = agentId,
             sessionId = sessionId,
             groupId = groupId,
+            preset = preset,
+            material = material,
+            addFlags = flags,
+            rayStart = rayStart,
+            rayEnd = rayEnd,
+            rayEndIsIntersection = rayEndIsIntersection,
+            scale = scale,
+            rotation = rotation
+        )
+        send(PrimBuildPackets.MSG_OBJECT_ADD, body, reliable = true, zeroCode = true)
+    }
+
+    fun updateObjectTransform(
+        localId: Int,
+        position: Vec3? = null,
+        rotation: Quat? = null,
+        scale: Vec3? = null,
+        editLinkedParts: Boolean = false
+    ) {
+        if (!running.get()) return
+        val entry = PrimBuildPackets.ObjectTransformEntry(
+            localId = localId,
+            position = position,
+            rotation = rotation,
+            scale = scale,
+            editLinkedParts = editLinkedParts
+        )
+        if ((entry.computeTypeMask() and 0x07) == 0) return
+        val body = PrimBuildPackets.buildMultipleObjectUpdateBody(agentId, sessionId, listOf(entry))
+        send(PrimBuildPackets.MSG_MULTIPLE_OBJECT_UPDATE, body, reliable = true, zeroCode = true)
+    }
+
+    fun setObjectName(localId: Int, name: String) {
+        if (!running.get()) return
+        val body = PrimBuildPackets.buildObjectNameBody(agentId, sessionId, localId, name)
+        send(PrimBuildPackets.MSG_OBJECT_NAME, body, reliable = true, zeroCode = true)
+    }
+
+    fun setObjectDescription(localId: Int, description: String) {
+        if (!running.get()) return
+        val body = PrimBuildPackets.buildObjectDescriptionBody(agentId, sessionId, localId, description)
+        send(PrimBuildPackets.MSG_OBJECT_DESCRIPTION, body, reliable = true, zeroCode = true)
+    }
+
+    fun updateObjectFlags(
+        localId: Int,
+        usePhysics: Boolean,
+        isPhantom: Boolean,
+        isTemporary: Boolean = false,
+        castsShadows: Boolean = true
+    ) {
+        if (!running.get()) return
+        val body = PrimBuildPackets.buildObjectFlagUpdateBody(
+            agentId = agentId,
+            sessionId = sessionId,
+            localId = localId,
+            usePhysics = usePhysics,
+            isTemporary = isTemporary,
+            isPhantom = isPhantom,
+            castsShadows = castsShadows
+        )
+        send(PrimBuildPackets.MSG_OBJECT_FLAG_UPDATE, body, reliable = true, zeroCode = true)
+    }
+
+    fun updateObjectShape(localId: Int, volumeParams: PrimBuildPackets.PrimVolumeParams) {
+        if (!running.get()) return
+        val body = PrimBuildPackets.buildObjectShapeBody(agentId, sessionId, listOf(localId to volumeParams))
+        send(PrimBuildPackets.MSG_OBJECT_SHAPE, body, reliable = true, zeroCode = true)
+    }
+
+    fun updateObjectAppearance(
+        localId: Int,
+        defaultTextureId: UUID?,
+        faceTextures: Map<Int, UUID> = emptyMap(),
+        color: ColorRgba,
+        faceColors: Map<Int, ColorRgba> = emptyMap(),
+        fullbright: Boolean,
+        faceFullbright: Map<Int, Boolean> = emptyMap(),
+        glow: Float,
+        faceGlows: Map<Int, Float> = emptyMap()
+    ) {
+        if (!running.get()) return
+        val teBytes = PrimBuildPackets.buildCompactTextureEntry(
+            defaultTextureId = defaultTextureId,
+            faceTextures = faceTextures,
+            defaultColor = color,
+            faceColors = faceColors,
+            fullbright = fullbright,
+            faceFullbright = faceFullbright,
+            glow = glow,
+            faceGlows = faceGlows
+        )
+        val body = PrimBuildPackets.buildObjectImageBody(agentId, sessionId, localId, teBytes)
+        send(PrimBuildPackets.MSG_OBJECT_IMAGE, body, reliable = true, zeroCode = true)
+    }
+
+    fun updateObjectExtraParams(
+        localId: Int,
+        paramType: Int,
+        paramInUse: Boolean,
+        paramData: ByteArray
+    ) {
+        if (!running.get()) return
+        val body = PrimBuildPackets.buildObjectExtraParamsBody(
+            agentId = agentId,
+            sessionId = sessionId,
+            localId = localId,
+            paramType = paramType,
+            paramInUse = paramInUse,
+            paramData = paramData
+        )
+        send(PrimBuildPackets.MSG_OBJECT_EXTRA_PARAMS, body, reliable = true, zeroCode = true)
+    }
+
+    fun linkObjects(localIds: List<Int>) {
+        if (!running.get() || localIds.size < 2) return
+        val body = PrimBuildPackets.buildObjectLinkBody(agentId, sessionId, localIds)
+        send(PrimBuildPackets.MSG_OBJECT_LINK, body, reliable = true, zeroCode = false)
+    }
+
+    fun delinkObjects(localIds: List<Int>) {
+        if (!running.get() || localIds.isEmpty()) return
+        val body = PrimBuildPackets.buildObjectDelinkBody(agentId, sessionId, localIds)
+        send(PrimBuildPackets.MSG_OBJECT_DELINK, body, reliable = true, zeroCode = false)
+    }
+
+    fun duplicateObjects(
+        localIds: List<Int>,
+        offset: Vec3 = Vec3(0.5f, 0.5f, 0f),
+        groupId: UUID = PrimBuildPackets.ZERO_UUID
+    ) {
+        if (!running.get() || localIds.isEmpty()) return
+        val body = PrimBuildPackets.buildObjectDuplicateBody(
+            agentId = agentId,
+            sessionId = sessionId,
+            groupId = groupId,
+            offset = offset,
+            localIds = localIds
+        )
+        send(PrimBuildPackets.MSG_OBJECT_DUPLICATE, body, reliable = true, zeroCode = true)
+    }
+
+    fun deRezObjects(
+        localIds: List<Int>,
+        destination: PrimBuildPackets.DeRezDestination,
+        destinationId: UUID = PrimBuildPackets.ZERO_UUID,
+        groupId: UUID = PrimBuildPackets.ZERO_UUID
+    ) {
+        if (!running.get() || localIds.isEmpty()) return
+        val body = PrimBuildPackets.buildObjectDeRezBody(
+            agentId = agentId,
+            sessionId = sessionId,
+            groupId = groupId,
+            destination = destination,
+            destinationId = destinationId,
+            localIds = localIds
+        )
+        send(PrimBuildPackets.MSG_OBJECT_DEREZ, body, reliable = true, zeroCode = true)
+    // ── Phase 10 World Management Outbound Senders ──────────────────────
+    fun sendDirectorySearch(queryId: UUID, queryText: String, category: DirectoryCategory) {
+        if (category == DirectoryCategory.PLACES) {
+            val body = WorldManagementPackets.buildDirPlacesQuery(
+                queryId = queryId,
+                queryText = queryText,
+                queryFlags = category.defaultFlags
+            send(WorldManagementPackets.MSG_DIR_PLACES_QUERY, body, reliable = true, zeroCode = true)
+        } else {
+            val body = WorldManagementPackets.buildDirFindQuery(
+            send(WorldManagementPackets.MSG_DIR_FIND_QUERY, body, reliable = true, zeroCode = true)
+    fun sendActivateGroup(groupId: UUID) {
+        val body = WorldManagementPackets.buildActivateGroup(agentId, sessionId, groupId)
+        send(WorldManagementPackets.MSG_ACTIVATE_GROUP, body, reliable = true, zeroCode = true)
+    fun sendGroupDetailsRequests(groupId: UUID) {
+        send(
+            WorldManagementPackets.MSG_GROUP_PROFILE_REQUEST,
+            WorldManagementPackets.buildGroupProfileRequest(agentId, sessionId, groupId),
+            reliable = true,
+            WorldManagementPackets.MSG_GROUP_TITLES_REQUEST,
+            WorldManagementPackets.buildGroupTitlesRequest(agentId, sessionId, groupId),
+            WorldManagementPackets.MSG_GROUP_ROLE_DATA_REQUEST,
+            WorldManagementPackets.buildGroupRoleDataRequest(agentId, sessionId, groupId),
+            WorldManagementPackets.MSG_GROUP_NOTICES_LIST_REQUEST,
+            WorldManagementPackets.buildGroupNoticesListRequest(agentId, sessionId, groupId),
+            zeroCode = false
+    fun sendGroupNoticeRequest(groupNoticeId: UUID) {
+        val body = WorldManagementPackets.buildGroupNoticeRequest(agentId, sessionId, groupNoticeId)
+        send(WorldManagementPackets.MSG_GROUP_NOTICE_REQUEST, body, reliable = true, zeroCode = false)
+    fun sendGroupTitleUpdate(groupId: UUID, titleRoleId: UUID) {
+        val body = WorldManagementPackets.buildGroupTitleUpdate(agentId, sessionId, groupId, titleRoleId)
+        send(WorldManagementPackets.MSG_GROUP_TITLE_UPDATE, body, reliable = true)
+    fun sendGroupNotice(groupId: UUID, fromAgentName: String, subject: String, message: String) {
+        val body = WorldManagementPackets.buildGroupNoticePacket(
             fromAgentName = fromAgentName,
             subject = subject,
             message = message
-        )
         send(LludpPackets.MSG_IMPROVED_INSTANT_MESSAGE, body, reliable = true, zeroCode = true)
-    }
-
     fun sendParcelPropertiesAt(pos: Vec3) {
-        if (!running.get()) return
         val west = (pos.x - 2f).coerceIn(0f, 252f)
         val south = (pos.y - 2f).coerceIn(0f, 252f)
         val body = WorldManagementPackets.buildParcelPropertiesRequest(
-            agentId = agentId,
-            sessionId = sessionId,
             west = west,
             south = south,
             east = (west + 4f).coerceAtMost(256f),
             north = (south + 4f).coerceAtMost(256f)
-        )
         send(WorldManagementPackets.MSG_PARCEL_PROPERTIES_REQUEST, body, reliable = true, zeroCode = true)
-    }
-
     fun sendParcelInfoRequest(parcelId: UUID) {
         if (!running.get() || parcelId == ZERO_UUID) return
         val body = WorldManagementPackets.buildParcelInfoRequest(agentId, sessionId, parcelId)
         send(WorldManagementPackets.MSG_PARCEL_INFO_REQUEST, body, reliable = true)
-    }
-
     fun sendParcelReturnObjects(localId: Int, returnType: ParcelReturnType) {
-        if (!running.get()) return
         val body = WorldManagementPackets.buildParcelReturnObjects(
-            agentId = agentId,
-            sessionId = sessionId,
-            localId = localId,
             returnType = returnType
-        )
         send(WorldManagementPackets.MSG_PARCEL_RETURN_OBJECTS, body, reliable = true, zeroCode = true)
-    }
-
     fun sendParcelBuyPass(localId: Int) {
-        if (!running.get()) return
         val body = WorldManagementPackets.buildParcelBuyPass(agentId, sessionId, localId)
         send(WorldManagementPackets.MSG_PARCEL_BUY_PASS, body, reliable = true)
-    }
-
     fun sendCreateInventoryFolder(folderId: UUID, parentId: UUID, type: Int, name: String) {
-        if (!running.get()) return
         val body = WorldManagementPackets.buildCreateInventoryFolder(
-            agentId = agentId,
-            sessionId = sessionId,
             folderId = folderId,
             parentId = parentId,
             type = type,
-            name = name
-        )
+            name = name,
         send(WorldManagementPackets.MSG_CREATE_INVENTORY_FOLDER, body, reliable = true)
-    }
-
     fun sendLinkInventoryItem(
         callbackId: Int = 0,
         folderId: UUID,
@@ -2295,55 +2429,31 @@ class LludpCircuitEngine {
         invType: Int,
         name: String,
         description: String
-    ) {
-        if (!running.get()) return
         val body = WorldManagementPackets.buildLinkInventoryItem(
-            agentId = agentId,
-            sessionId = sessionId,
             callbackId = callbackId,
-            folderId = folderId,
             oldItemId = oldItemId,
             assetType = assetType,
             invType = invType,
-            name = name,
             description = description
-        )
         send(WorldManagementPackets.MSG_LINK_INVENTORY_ITEM, body, reliable = true, zeroCode = true)
-    }
-
     fun sendMuteListRequest(muteCrc: Int = 0) {
-        if (!running.get()) return
         val body = WorldManagementPackets.buildMuteListRequest(agentId, sessionId, muteCrc)
         send(WorldManagementPackets.MSG_MUTE_LIST_REQUEST, body, reliable = true)
-    }
-
     fun sendUpdateMuteListEntry(entry: MuteEntry) {
-        if (!running.get()) return
         val body = WorldManagementPackets.buildUpdateMuteListEntry(agentId, sessionId, entry)
         send(WorldManagementPackets.MSG_UPDATE_MUTE_LIST_ENTRY, body, reliable = true)
-    }
-
     fun sendRemoveMuteListEntry(muteId: UUID, muteName: String) {
-        if (!running.get()) return
         val body = WorldManagementPackets.buildRemoveMuteListEntry(agentId, sessionId, muteId, muteName)
         send(WorldManagementPackets.MSG_REMOVE_MUTE_LIST_ENTRY, body, reliable = true)
-    }
-
     fun sendRequestPayPrice(objectId: UUID) {
         if (!running.get() || objectId == ZERO_UUID) return
         val body = WorldManagementPackets.buildRequestPayPrice(objectId)
         send(WorldManagementPackets.MSG_REQUEST_PAY_PRICE, body, reliable = true)
-    }
-
     fun sendMoneyTransferRequest(destId: UUID, amount: Int, description: String = "") {
         if (!running.get() || amount <= 0) return
         val body = WorldManagementPackets.buildMoneyTransferRequest(
-            agentId = agentId,
-            sessionId = sessionId,
             destId = destId,
             amount = amount,
-            description = description
-        )
         send(WorldManagementPackets.MSG_MONEY_TRANSFER_REQUEST, body, reliable = true, zeroCode = true)
     fun sendScriptAnswerYes(taskId: UUID, itemId: UUID, questions: Int) {
         val body = LludpPackets.buildScriptAnswerYes(agentId, sessionId, taskId, itemId, questions)

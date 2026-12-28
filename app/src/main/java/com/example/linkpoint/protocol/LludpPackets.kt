@@ -130,6 +130,7 @@ object LludpPackets {
     const val MSG_MAP_BLOCK_REQUEST: Int = 0xFFFF0197.toInt()
     const val MSG_MAP_NAME_REQUEST: Int = 0xFFFF0198.toInt()          // Low 408
     const val MSG_MAP_BLOCK_REPLY: Int = 0xFFFF0199.toInt()
+    const val MSG_DEREZ_ACK: Int = 0xFFFF0124.toInt()            // Low 292, Unencoded
     // Fixed frequency message IDs (0xFFFFFF + 1 byte, Unencoded — never zerocoded)
     const val MSG_PACKET_ACK: Int = 0xFFFFFFFB.toInt()
     const val MSG_CLOSE_CIRCUIT: Int = 0xFFFFFFFD.toInt()
@@ -428,6 +429,7 @@ object LludpPackets {
         val msgBytes = rawMsg.toByteArray()
         val ackTailSize = if (acks.isNotEmpty()) acks.size * 4 + 1 else 0
         val encoded = if (useZeroCoding) zeroEncode(msgBytes) else msgBytes
+        val actuallyZeroCoded = useZeroCoding && (6 + encoded.size + ackTailSize <= 1200 || encoded.size <= msgBytes.size)
         val actuallyZeroCoded = useZeroCoding && (6 + encoded.size + ackTailSize <= 1200 || encoded.size < msgBytes.size)
         val shouldZeroCode = useZeroCoding || forceZeroCoding
         val encoded = if (shouldZeroCode) zeroEncode(msgBytes) else msgBytes
@@ -1500,6 +1502,11 @@ object LludpPackets {
         buf.putFloat(v.x)
         buf.putFloat(v.y)
         buf.putFloat(v.z)
+    }
+
+    fun readVec3(buf: ByteBuffer): Vec3 {
+        if (buf.remaining() < 12) return Vec3()
+        return Vec3(buf.float, buf.float, buf.float)
     }
 
     /**
