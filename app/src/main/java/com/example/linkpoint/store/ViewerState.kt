@@ -8,6 +8,7 @@ import com.example.linkpoint.designsystem.DockPosition
 import com.example.linkpoint.designsystem.DockToolId
 import com.example.linkpoint.designsystem.PersonalDesignState
 import com.example.linkpoint.designsystem.TelemetryPosition
+import com.example.linkpoint.management.WorldManagementState
 import com.example.linkpoint.protocol.AssetStreamStats
 import com.example.linkpoint.protocol.ChatEmoteFormatter
 import com.example.linkpoint.protocol.ConnectionHealthSnapshot
@@ -278,6 +279,8 @@ data class ViewerState(
     val activeNotecard: NotecardViewerState? = null,
     val activeTexturePreview: TexturePreviewState? = null,
     val mapRegions: List<MapRegionTile> = emptyList(),
+    val worldManagement: WorldManagementState = WorldManagementState(),
+    val lindenBalance: Int = 2500,
     val lindenBalance: Int? = null,
     val simulatorFeatures: SimulatorFeatures? = null,
     val neighborSimulators: Map<Long, NeighborSimulatorEndpoint> = emptyMap(),

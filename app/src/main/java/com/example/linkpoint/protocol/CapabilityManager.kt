@@ -1,5 +1,13 @@
 package com.example.linkpoint.protocol
 
+import com.example.linkpoint.management.Ais3OutfitProtocol
+import com.example.linkpoint.management.Ais3OutfitSaveResult
+import com.example.linkpoint.management.GroupMembershipInfo
+import com.example.linkpoint.management.LindenNotecardCodec
+import com.example.linkpoint.management.NotecardCapProtocol
+import com.example.linkpoint.management.NotecardUploadResult
+import com.example.linkpoint.management.OutfitSavePlan
+import com.example.linkpoint.management.WorldManagementPackets
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -127,6 +135,7 @@ sealed class CapsEvent {
         val transactionSuccess: Boolean = true,
         val description: String = ""
     data class AttachmentsUpdated(val updates: List<CapsAttachmentTransform>) : CapsEvent()
+    data class AgentGroupDataUpdate(val agentId: UUID?, val groups: List<GroupMembershipInfo>) : CapsEvent()
     data class ChatterBoxInvitationReceived(
         val sessionId: UUID,
         val sessionName: String,
@@ -135,13 +144,10 @@ sealed class CapsEvent {
         val message: String
     ) : CapsEvent()
     data class ChatterBoxSessionEventReceived(
-        val sessionId: UUID,
-        val sessionName: String,
         val success: Boolean,
         val fromAgentId: UUID? = null,
         val fromName: String? = null,
         val chatMessage: String? = null
-    ) : CapsEvent()
     data class EnvironmentUpdated(val settings: com.example.linkpoint.scene.RegionEnvironmentSettings) : CapsEvent()
     data class RenderMaterialsUpdated(val materials: Map<UUID, com.example.linkpoint.scene.FaceMaterialParams>) : CapsEvent()
     data class GenericNotice(val title: String, val message: String) : CapsEvent()
@@ -219,11 +225,14 @@ class CapabilityManager(
         const val CAP_SL_VOICE_WEBRTC = "SLVoiceWebRTC"
 
         private val LLSD_XML_MEDIA = "application/llsd+xml; charset=utf-8".toMediaType()
-        val REQUESTED_CAPS: List<String> = listOf(
+        val REQUESTED_CAPS = listOf(
             "EventQueueGet",
+            "InventoryAPIv3",
+            "LibraryAPIv3",
+            "IncrementCOFVersion",
+        val REQUESTED_CAPS: List<String> = listOf(
             CAP_SIMULATOR_FEATURES,
         internal val REQUESTED_CAPS = listOf(
-        val REQUESTED_CAPS = listOf(
 
         const val CAP_INVENTORY_API_V3 = "InventoryAPIv3"
         const val CAP_LIBRARY_API_V3 = "LibraryAPIv3"
@@ -250,6 +259,8 @@ class CapabilityManager(
             "UpdateAvatarAppearance",
             "AttachmentResources",
             "UpdateAgentInformation",
+            "GroupAPIv1",
+            "GroupMemberData",
             "ChatSessionRequest",
             "GroupAPIv1",
             "GroupMemberData",
@@ -257,6 +268,11 @@ class CapabilityManager(
             "DeclineFriendship",
             "MapLayer",
             "EnvironmentSettings",
+            "SimulatorFeatures",
+            "UpdateNotecardAgentInventory",
+            "UpdateNotecardTaskInventory",
+            "CopyInventoryFromNotecard",
+            "ParcelPropertiesUpdate"
             CAP_PROVISION_VOICE_ACCOUNT,
             CAP_PARCEL_VOICE_INFO,
             CAP_VOICE_SIGNALING,
@@ -1010,9 +1026,7 @@ class CapabilityManager(
                                 val parsed = LlsdCodec.parseXml(resp.body?.string().orEmpty())
                                 val idVal = parsed["id"]
                                 if (idVal is LlsdValue.IntVal) ackId = idVal.value
-                                parsed["events"].asList().forEach { evt ->
-                                    runCatching { dispatchCapsEvent(evt["message"].asString(), evt["body"]) }
-                                }
+                                dispatchEventQueuePayload(parsed)
                             }
                             resp.code == 502 || resp.code == 504 -> {
                                 // Normal SL/OpenSim EventQueueGet long-poll timeout (no events within 30s)
@@ -1068,11 +1082,20 @@ class CapabilityManager(
         }
     }
 
+    internal fun dispatchEventQueuePayload(parsed: LlsdValue) {
+        parsed["events"].asList().forEach { evt ->
+            runCatching { dispatchCapsEvent(evt["message"].asString(), evt["body"]) }
+        }
+    }
+
+    internal fun dispatchEventQueuePayloadForTesting(xml: String) {
+        val parsed = LlsdCodec.parseXml(xml)
+        dispatchEventQueuePayload(parsed)
+    }
+
     internal fun dispatchCapsEvent(message: String, body: LlsdValue) {
     internal fun dispatchCapsEventForTesting(message: String, body: LlsdValue) {
         dispatchCapsEvent(message, body)
-    }
-
     private fun extractSimIp(node: LlsdValue): String {
         val raw = node["SimIP"].takeIf { it !is LlsdValue.Undef } ?: node["sim_ip"]
         val ipBytes = (raw as? LlsdValue.Binary)?.bytes
@@ -1086,6 +1109,18 @@ class CapabilityManager(
         return handleVal.asLong(0L)
     private fun dispatchCapsEvent(message: String, body: LlsdValue) {
         when (message) {
+            "AgentGroupDataUpdate" -> {
+                val agentDataNode = body["AgentData"]
+                val agentBlock = when (agentDataNode) {
+                    is LlsdValue.ArrayVal -> agentDataNode.items.firstOrNull()
+                    is LlsdValue.MapVal -> agentDataNode
+                    else -> null
+                }
+                val agentId = agentBlock?.let { firstUuid(it, "AgentID", "agent_id") }
+                    ?: firstUuid(body, "AgentID", "agent_id")
+                val groups = WorldManagementPackets.parseAgentGroupDataUpdateLlsd(body)
+                _capsEvents.tryEmit(CapsEvent.AgentGroupDataUpdate(agentId = agentId, groups = groups))
+            }
             "TeleportFinish" -> {
                 val info = body["Info"].asList().firstOrNull()
                     ?: body["Info"].takeIf { it is LlsdValue.MapVal }
@@ -1400,6 +1435,71 @@ class CapabilityManager(
             fetchDescendentsViaCap(descUrl, CAP_FETCH_LIB_DESCENDENTS_2, folderId, ownerId)
         }
 
+    /**
+     * Two-stage Second Life `UpdateNotecardAgentInventory` (or `UpdateNotecardTaskInventory`)
+     * Seed CAP upload:
+     * 1. POST LLSD XML `{ item_id: <uuid> }` to capability URL to obtain `uploader` URL.
+     * 2. POST `Linden text version 2` payload (`application/vnd.ll.notecard`) to `uploader` URL
+     *    and parse `{ state: "complete", new_asset: <uuid> }`.
+     */
+    suspend fun updateNotecardAgentInventory(
+        itemId: UUID,
+        bodyText: String,
+        taskId: UUID? = null
+    ): NotecardUploadResult = withContext(Dispatchers.IO) {
+        val capName = if (taskId == null) {
+            NotecardCapProtocol.CAP_UPDATE_NOTECARD_AGENT
+        } else {
+            NotecardCapProtocol.CAP_UPDATE_NOTECARD_TASK
+        }
+        val capUrl = capabilities[capName]
+            ?: return@withContext NotecardUploadResult(
+                success = false,
+                newAssetId = null,
+                statusMessage = "Capability $capName not negotiated on region"
+            )
+
+        try {
+            val initXml = NotecardCapProtocol.buildRequestXml(itemId = itemId, taskId = taskId)
+            val initReq = Request.Builder()
+                .url(capUrl)
+                .header("Accept", "application/llsd+xml")
+                .post(initXml.toRequestBody(LLSD_XML_MEDIA))
+                .build()
+
+            val uploaderUrl = httpClient.newCall(initReq).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    return@withContext NotecardUploadResult(
+                        success = false,
+                        newAssetId = null,
+                        statusMessage = "Notecard uploader init HTTP ${resp.code}"
+                    )
+                }
+                val xml = resp.body?.string().orEmpty()
+                NotecardCapProtocol.parseUploaderUrl(xml, lastSeedUrl.ifBlank { capUrl })
+            } ?: return@withContext NotecardUploadResult(
+                success = false,
+                newAssetId = null,
+                statusMessage = "Missing uploader URL in $capName reply"
+            )
+
+            val notecardBytes = LindenNotecardCodec.encode(bodyText)
+            val uploadMedia = LindenNotecardCodec.MIME_TYPE.toMediaType()
+            val uploadReq = Request.Builder()
+                .url(uploaderUrl)
+                .header("Accept", "application/llsd+xml")
+                .post(notecardBytes.toRequestBody(uploadMedia))
+                .build()
+
+            httpClient.newCall(uploadReq).execute().use { uploadResp ->
+                if (!uploadResp.isSuccessful) {
+                    return@withContext NotecardUploadResult(
+                        success = false,
+                        newAssetId = null,
+                        statusMessage = "Notecard asset upload HTTP ${uploadResp.code}"
+                    )
+                }
+                NotecardCapProtocol.parseUploadReply(uploadResp.body?.string().orEmpty())
     private suspend fun fetchAisCategoryChildren(baseCapUrl: String, folderId: UUID): FetchedInventoryContents {
         val url = "$baseCapUrl/category/$folderId/children"
         val req = Request.Builder()
@@ -1407,7 +1507,6 @@ class CapabilityManager(
             .header("User-Agent", XmlRpcLoginClient.VIEWER_USER_AGENT)
             .header("Accept", "application/llsd+xml, text/xml")
             .get()
-            .build()
         return try {
             httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return FetchedInventoryContents()
@@ -1417,7 +1516,6 @@ class CapabilityManager(
             throw e
         } catch (_: Exception) {
             FetchedInventoryContents()
-    }
     private suspend fun fetchDescendentsViaCap(
         url: String,
         capName: String,
@@ -1431,108 +1529,53 @@ class CapabilityManager(
                 "fetch_folders" to LlsdValue.Bool(true),
                 "fetch_items" to LlsdValue.Bool(true),
                 "sort_order" to LlsdValue.IntVal(0)
-            )
-        )
         val payload = LlsdValue.MapVal(mapOf("folders" to LlsdValue.ArrayVal(listOf(folderReq))))
         val xmlPayload = LlsdCodec.toXml(payload)
         var lastError: ClassifiedNetworkError? = null
         for (attempt in 1..2) {
-            val req = Request.Builder()
-                .url(url)
-                .header("User-Agent", XmlRpcLoginClient.VIEWER_USER_AGENT)
                 .post(xmlPayload.toRequestBody(LLSD_XML_MEDIA))
-                .build()
-            try {
-                httpClient.newCall(req).execute().use { resp ->
                     if (resp.isSuccessful) {
-                        val parsed = LlsdCodec.parseXml(resp.body?.string().orEmpty())
                         return InventoryDescendentsParser.parse(parsed, folderId)
-                    }
                     lastError = NetworkResilience.classifyHttpStatus(
                         ProtocolLayer.CAPS_SEED,
                         resp.code,
-                        capName
-                    )
-                }
-            } catch (e: CancellationException) {
-                throw e
+                        capName,
             } catch (e: Exception) {
                 lastError = NetworkResilience.classifyException(
-                    ProtocolLayer.CAPS_SEED,
-                    capName,
                     e
-                )
-            }
             if (attempt == 1 && lastError?.category?.isRetryable == true) {
                 delay(800L)
             } else break
-        }
         lastError?.let {
             _capsEvents.tryEmit(CapsEvent.CapsError(it.layer, it.category, it.userMessage, it.technicalDetail))
-        }
         return FetchedInventoryContents()
-    }
-
-    /**
      * AISv3 `AISAPI::FetchCOF` / `AISAPI::FetchCategoryLinks` (`indra/newview/llaisapi.cpp`):
      * `GET <InventoryAPIv3>/category/<cofFolderId ?: "current">/links`.
-     */
     suspend fun fetchCofLinks(cofFolderId: UUID? = null): FetchedInventoryContents =
         withContext(Dispatchers.IO) {
             val invCap = capabilities[CAP_INVENTORY_API_V3]?.trimEnd('/')
                 ?: return@withContext FetchedInventoryContents()
             val selector = cofFolderId?.toString() ?: "current"
             val url = "$invCap/category/$selector/links"
-            val req = Request.Builder()
-                .url(url)
-                .header("User-Agent", XmlRpcLoginClient.VIEWER_USER_AGENT)
-                .header("Accept", "application/llsd+xml, text/xml")
-                .get()
-                .build()
-            try {
-                httpClient.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) return@withContext FetchedInventoryContents()
-                    val parsed = LlsdCodec.parseXml(resp.body?.string().orEmpty())
                     InventoryDescendentsParser.parse(parsed, cofFolderId ?: UUID(0L, 0L))
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                FetchedInventoryContents()
-            }
-        }
-
-    /**
      * AISv3 `AISAPI::CreateInventory` (`indra/newview/llaisapi.cpp`):
      * `POST <InventoryAPIv3>/category/<parentFolderId>?tid=<uuid>` with LLSD `{"links": [...]}`
      * where each link carries `linked_id`, `type` (`AT_LINK = 24` or `AT_LINK_FOLDER = 25`),
      * `inv_type` (`SlInventoryType`), `name`, and `desc`.
-     */
     suspend fun createInventoryLinks(
         parentFolderId: UUID,
         links: List<AisLinkRequest>,
         transactionId: UUID = UUID.randomUUID()
     ): AisMutationResult = withContext(Dispatchers.IO) {
         if (links.isEmpty()) return@withContext AisMutationResult(success = true, statusCode = 200)
-        val invCap = capabilities[CAP_INVENTORY_API_V3]?.trimEnd('/')
             ?: return@withContext AisMutationResult(success = false)
         val url = "$invCap/category/$parentFolderId?tid=$transactionId"
         val payload = buildLinksPayload(links)
-        val req = Request.Builder()
-            .url(url)
-            .header("User-Agent", XmlRpcLoginClient.VIEWER_USER_AGENT)
-            .header("Accept", "application/llsd+xml, text/xml")
             .post(LlsdCodec.toXml(payload).toRequestBody(LLSD_XML_MEDIA))
-            .build()
-
-        try {
-            httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) {
                     ProtocolAuditLogger.logWarn(
                         "[AIS3] CreateInventory links failed HTTP ${resp.code} on ${ProtocolAuditLogger.redactCapabilityUrl(url)} (parent=$parentFolderId)"
-                    )
                     return@withContext AisMutationResult(success = false, statusCode = resp.code)
-                }
                 val body = resp.body?.string().orEmpty()
                 val parsed = if (body.isNotBlank()) LlsdCodec.parseXml(body) else LlsdValue.Undef
                 val contents = InventoryDescendentsParser.parse(parsed, parentFolderId)
@@ -1541,21 +1584,40 @@ class CapabilityManager(
                     createdLinks = contents.links,
                     categoryVersions = contents.categoryVersions,
                     statusCode = resp.code
-                )
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            val classified = NetworkResilience.classifyException(ProtocolLayer.CAPS_SEED, capName, e)
+            _capsEvents.tryEmit(
+                CapsEvent.CapsError(
+                    classified.layer,
+                    classified.category,
+                    classified.userMessage,
+                    classified.technicalDetail
+                )
+            )
+            NotecardUploadResult(
+                success = false,
+                newAssetId = null,
+                statusMessage = classified.userMessage
+            )
             ProtocolAuditLogger.logWarn(
                 "[AIS3] CreateInventory links exception on ${ProtocolAuditLogger.redactCapabilityUrl(url)}: ${e.message}"
-            )
             AisMutationResult(success = false)
         }
     }
 
     /**
-     * Convenience helper for adding a single item link (`AT_LINK = 24`) to the Current Outfit Folder (`COF`).
+     * Increments the simulator Current Outfit Folder (COF) version via `IncrementCOFVersion`
+     * HTTP GET capability (`indra/newview/llappearancemgr.cpp`).
      */
+    suspend fun incrementCofVersion(): Pair<Boolean, Int?> = withContext(Dispatchers.IO) {
+        val capUrl = capabilities[Ais3OutfitProtocol.CAP_INCREMENT_COF_VERSION]
+            ?: return@withContext false to null
+        val req = Request.Builder()
+            .url(capUrl)
+     * Convenience helper for adding a single item link (`AT_LINK = 24`) to the Current Outfit Folder (`COF`).
     suspend fun createCofLink(
         cofFolderId: UUID,
         targetItemId: UUID,
@@ -1572,15 +1634,11 @@ class CapabilityManager(
                 name = name,
                 description = description
             )
-        )
-    )
 
     /**
      * AISv3 `AISAPI::SlamFolder` (`indra/newview/llaisapi.cpp`):
      * `PUT <InventoryAPIv3>/category/<cofFolderId>/links?tid=<uuid>` replacing all links in `cofFolderId`.
-     */
     suspend fun slamCofLinks(
-        cofFolderId: UUID,
         links: List<AisLinkRequest>,
         transactionId: UUID = UUID.randomUUID()
     ): AisMutationResult = withContext(Dispatchers.IO) {
@@ -1588,7 +1646,6 @@ class CapabilityManager(
             ?: return@withContext AisMutationResult(success = false)
         val url = "$invCap/category/$cofFolderId/links?tid=$transactionId"
         val payload = buildLinksPayload(links)
-        val req = Request.Builder()
             .url(url)
             .header("User-Agent", XmlRpcLoginClient.VIEWER_USER_AGENT)
             .header("Accept", "application/llsd+xml, text/xml")
@@ -1607,75 +1664,46 @@ class CapabilityManager(
                     createdLinks = contents.links,
                     categoryVersions = contents.categoryVersions,
                     statusCode = resp.code
-                )
-            }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
             AisMutationResult(success = false)
-        }
-    }
-
-    /**
      * AISv3 `AISAPI::RemoveItem` (`indra/newview/llaisapi.cpp`):
      * `DELETE <InventoryAPIv3>/item/<itemId>` (treats HTTP `2xx` and `410 Gone` as success).
-     */
     suspend fun removeInventoryItem(itemId: UUID): AisMutationResult = withContext(Dispatchers.IO) {
-        val invCap = capabilities[CAP_INVENTORY_API_V3]?.trimEnd('/')
-            ?: return@withContext AisMutationResult(success = false)
         val url = "$invCap/item/$itemId"
-        val req = Request.Builder()
-            .url(url)
-            .header("User-Agent", XmlRpcLoginClient.VIEWER_USER_AGENT)
-            .header("Accept", "application/llsd+xml, text/xml")
             .delete()
-            .build()
-        try {
-            httpClient.newCall(req).execute().use { resp ->
                 val ok = resp.isSuccessful || resp.code == 410
                 if (!ok) {
                     ProtocolAuditLogger.logWarn(
                         "[AIS3] RemoveItem failed HTTP ${resp.code} on ${ProtocolAuditLogger.redactCapabilityUrl(url)} (item=$itemId)"
-                    )
-                    return@withContext AisMutationResult(success = false, statusCode = resp.code)
-                }
-                val body = resp.body?.string().orEmpty()
-                val parsed = if (body.isNotBlank()) LlsdCodec.parseXml(body) else LlsdValue.Undef
                 val contents = InventoryDescendentsParser.parse(parsed, UUID(0L, 0L))
-                AisMutationResult(
-                    success = true,
-                    categoryVersions = contents.categoryVersions,
-                    statusCode = resp.code
-                )
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            AisMutationResult(success = false)
-        }
-    }
-
-    /**
      * Bumps the Current Outfit Folder (`COF`) version on Agni via `GET <IncrementCOFVersion>`
      * (`llappearancemgr.cpp` / LibreMetaverse `AppearanceManager`), returning the updated version.
-     */
     suspend fun incrementCofVersion(): Int? = withContext(Dispatchers.IO) {
         val url = capabilities[CAP_INCREMENT_COF_VERSION]?.trim()
             ?: return@withContext null
-        val req = Request.Builder()
-            .url(url)
             .header("User-Agent", XmlRpcLoginClient.VIEWER_USER_AGENT)
             .header("Accept", "application/llsd+xml, text/xml")
             .get()
             .build()
         try {
             httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@withContext false to null
+                val raw = resp.body?.string().orEmpty()
+                val parsed = runCatching { LlsdCodec.parseXml(raw) }.getOrNull()
+                val ver = parsed?.let { Ais3OutfitProtocol.parseCofVersion(it) }
+                true to ver
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false to null
                 if (!resp.isSuccessful) {
                     ProtocolAuditLogger.logWarn(
                         "[COF] IncrementCOFVersion failed HTTP ${resp.code} on ${ProtocolAuditLogger.redactCapabilityUrl(url)}"
                     )
                     return@withContext null
-                }
                 val body = resp.body?.string().orEmpty()
                 if (body.isBlank()) return@withContext null
                 val parsed = LlsdCodec.parseXml(body)
@@ -1686,24 +1714,121 @@ class CapabilityManager(
                     else -> {
                         val updatedMap = parsed["_updated_category_versions"].asMap()
                         updatedMap.values.firstOrNull()?.asInt(0)
-                    }
-                }
-            }
-        } catch (e: CancellationException) {
-            throw e
         } catch (e: Exception) {
-            ProtocolAuditLogger.logWarn(
                 "[COF] IncrementCOFVersion exception on ${ProtocolAuditLogger.redactCapabilityUrl(url)}: ${e.message}"
-            )
             null
         }
     }
 
     /**
+     * Saves an outfit and updates Current Outfit Folder (`FT_CURRENT_OUTFIT`) symbolic links
+     * via Second Life AISv3 (`InventoryAPIv3` + `IncrementCOFVersion` per `llaisapi.cpp`).
+     */
+    suspend fun saveOutfitViaAis3(plan: OutfitSavePlan): Ais3OutfitSaveResult = withContext(Dispatchers.IO) {
+        val aisBase = capabilities[Ais3OutfitProtocol.CAP_INVENTORY_API_V3]?.trimEnd('/')
+            ?: return@withContext Ais3OutfitSaveResult(
+                success = false,
+                usedAis3 = false,
+                outfitFolderId = plan.outfitFolderId,
+                statusMessage = "Capability ${Ais3OutfitProtocol.CAP_INVENTORY_API_V3} not negotiated"
+            )
+
+        try {
+            val createCatUrl = "$aisBase/category/${plan.parentMyOutfitsId}?tid=${UUID.randomUUID()}"
+            val createCatXml = Ais3OutfitProtocol.buildCreateOutfitCategoryXml(plan)
+            val createCatReq = Request.Builder()
+                .url(createCatUrl)
+                .header("User-Agent", XmlRpcLoginClient.VIEWER_USER_AGENT)
+                .header("Accept", "application/llsd+xml")
+                .post(createCatXml.toRequestBody(LLSD_XML_MEDIA))
+                .build()
+
+            var resolvedOutfitId = plan.outfitFolderId
+            val createdLinks = mutableListOf<UUID>()
+
+            httpClient.newCall(createCatReq).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    return@withContext Ais3OutfitSaveResult(
+                        success = false,
+                        usedAis3 = false,
+                        outfitFolderId = plan.outfitFolderId,
+                        statusMessage = "AISv3 category creation HTTP ${resp.code}"
+                    )
+                }
+                val parsed = runCatching { LlsdCodec.parseXml(resp.body?.string().orEmpty()) }.getOrNull()
+                if (parsed != null) {
+                    Ais3OutfitProtocol.parseEmbeddedCategoryId(parsed)?.let { resolvedOutfitId = it }
+                    createdLinks += Ais3OutfitProtocol.parseEmbeddedLinkIds(parsed)
+                }
+            }
+
+            val cofId = plan.currentOutfitFolderId
+            if (cofId != null) {
+                val cofLinks = plan.linksToCreate.filter { it.targetFolderId == cofId }
+                if (cofLinks.isNotEmpty()) {
+                    val cofUrl = "$aisBase/category/$cofId?tid=${UUID.randomUUID()}"
+                    val cofXml = Ais3OutfitProtocol.buildCreateLinksXml(
+                        links = cofLinks,
+                        outfitFolderIdOverride = resolvedOutfitId
+                    )
+                    val cofReq = Request.Builder()
+                        .url(cofUrl)
+                        .header("User-Agent", XmlRpcLoginClient.VIEWER_USER_AGENT)
+                        .header("Accept", "application/llsd+xml")
+                        .post(cofXml.toRequestBody(LLSD_XML_MEDIA))
+                        .build()
+
+                    httpClient.newCall(cofReq).execute().use { cofResp ->
+                        if (!cofResp.isSuccessful) {
+                            return@withContext Ais3OutfitSaveResult(
+                                success = false,
+                                usedAis3 = false,
+                                outfitFolderId = resolvedOutfitId,
+                                statusMessage = "AISv3 COF link update HTTP ${cofResp.code}"
+                            )
+                        }
+                        val parsed = runCatching { LlsdCodec.parseXml(cofResp.body?.string().orEmpty()) }.getOrNull()
+                        if (parsed != null) {
+                            createdLinks += Ais3OutfitProtocol.parseEmbeddedLinkIds(parsed)
+                        }
+                    }
+                }
+            }
+
+            val (cofInc, cofVer) = if (hasCapability(Ais3OutfitProtocol.CAP_INCREMENT_COF_VERSION)) {
+                incrementCofVersion()
+            } else {
+                false to null
+            }
+
+            val verSuffix = cofVer?.let { " • COF v$it" }.orEmpty()
+            Ais3OutfitSaveResult(
+                success = true,
+                usedAis3 = true,
+                outfitFolderId = resolvedOutfitId,
+                createdLinkIds = createdLinks,
+                cofVersion = cofVer,
+                cofVersionIncremented = cofInc,
+                statusMessage = "Saved outfit '${plan.outfitName}' via AISv3$verSuffix"
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val classified = NetworkResilience.classifyException(
+                ProtocolLayer.CAPS_SEED,
+                Ais3OutfitProtocol.CAP_INVENTORY_API_V3,
+                e
+            )
+            Ais3OutfitSaveResult(
+                success = false,
+                usedAis3 = false,
+                outfitFolderId = plan.outfitFolderId,
+                statusMessage = classified.userMessage
+            )
+        }
      * Synchronizes a wearable outfit change using Agni AISv3 (`InventoryAPIv3` link creation/removal in
      * `Current Outfit` + `IncrementCOFVersion` bump) when granted, or falls back to OpenSim UDP
      * `AgentIsNowWearing` (`0xFFFF017F`) via [onUdpFallback].
-     */
     suspend fun syncWearableCofOrFallback(
         cofFolderId: UUID?,
         linkToCreate: AisLinkRequest? = null,
@@ -1713,62 +1838,36 @@ class CapabilityManager(
         if (!hasAis3Support() || cofFolderId == null) {
             onUdpFallback()
             return OutfitCofSyncResult(usedAis3Cof = false, usedUdpFallback = true)
-        }
-
         val removed = mutableListOf<UUID>()
         for (linkItemId in linkItemIdsToRemove) {
             val delRes = removeInventoryItem(linkItemId)
             if (!delRes.success) {
-                onUdpFallback()
                 return OutfitCofSyncResult(
                     usedAis3Cof = false,
                     usedUdpFallback = true,
-                    removedLinkItemIds = removed
-                )
-            }
+                    removedLinkItemIds = removed,
             removed.add(linkItemId)
-        }
-
         var createdLinkId: UUID? = null
         var nextVersion: Int? = null
         if (linkToCreate != null) {
             val createRes = createInventoryLinks(cofFolderId, listOf(linkToCreate))
             if (!createRes.success) {
-                onUdpFallback()
-                return OutfitCofSyncResult(
-                    usedAis3Cof = false,
-                    usedUdpFallback = true,
-                    removedLinkItemIds = removed
-                )
-            }
             createdLinkId = createRes.createdLinks.firstOrNull { it.linkedId == linkToCreate.linkedId }?.linkItemId
                 ?: createRes.createdLinks.firstOrNull()?.linkItemId
             nextVersion = createRes.categoryVersions[cofFolderId]
-        }
-
         if (hasCofVersionSupport()) {
             val bumped = incrementCofVersion()
             if (bumped != null) {
                 nextVersion = bumped
-            }
-        }
-
-        return OutfitCofSyncResult(
             usedAis3Cof = true,
             usedUdpFallback = false,
             createdLinkItemId = createdLinkId,
-            removedLinkItemIds = removed,
             updatedCofVersion = nextVersion
-        )
-    }
-
     private fun buildLinksPayload(links: List<AisLinkRequest>): LlsdValue.MapVal {
         val arrayItems = links.map { link ->
             val linkType = if (link.assetType == SlAssetType.LINK_FOLDER) {
                 SlAssetType.LINK_FOLDER
-            } else {
                 SlAssetType.LINK
-            }
             LlsdValue.MapVal(
                 linkedMapOf(
                     "linked_id" to LlsdValue.Uuid(link.linkedId),
@@ -1776,41 +1875,28 @@ class CapabilityManager(
                     "inv_type" to LlsdValue.IntVal(link.inventoryType.code),
                     "name" to LlsdValue.Str(link.name),
                     "desc" to LlsdValue.Str(link.description)
-                )
-            )
-        }
         return LlsdValue.MapVal(mapOf("links" to LlsdValue.ArrayVal(arrayItems)))
-    }
-
     /**
      * Queries the current region's negotiated `SimulatorFeatures` HTTP capability via GET,
      * parses key region capability flags (`MeshRezEnabled`, `PhysicsShapeTypes`,
      * `PBRMaterialEnabled` / `RenderMaterials`, `VoiceServerType`, `MaxMaterialsPerTransaction`),
      * caches the per-region snapshot, and emits [CapsEvent.SimulatorFeaturesReceived].
-     */
     suspend fun fetchSimulatorFeatures(): SimulatorFeatures? = withContext(Dispatchers.IO) {
         val url = capabilities["SimulatorFeatures"] ?: return@withContext null
         val req = Request.Builder()
             .url(url)
-            .header("User-Agent", XmlRpcLoginClient.VIEWER_USER_AGENT)
             .header("Accept", "application/llsd+xml, application/llsd+binary, text/xml")
             .get()
-            .build()
-        try {
             httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@withContext null
                 val contentType = resp.header("Content-Type").orEmpty().lowercase()
                 val rawBytes = resp.body?.bytes() ?: return@withContext null
                 if (rawBytes.isEmpty()) return@withContext null
-
                 val parsed = if (contentType.contains("llsd+binary") ||
                     (rawBytes.size >= 18 && String(rawBytes, 0, 18, Charsets.US_ASCII).startsWith("<? llsd/binary ?>"))
                 ) {
                     LlsdCodec.parseBinary(rawBytes)
-                } else {
                     LlsdCodec.parseXml(String(rawBytes, Charsets.UTF_8))
-                }
-
                 val features = parseSimulatorFeatures(parsed, capabilities.toMap()) ?: return@withContext null
                 _simulatorFeatures = features
                 ProtocolAuditLogger.logInfo(
@@ -1818,77 +1904,48 @@ class CapabilityManager(
                         "physics=${features.physicsShapeTypes}, pbr=${features.pbrMaterialEnabled}, " +
                         "renderMat=${features.renderMaterialsEnabled}, voice=${features.voiceServerType.ifBlank { "default" }}, " +
                         "maxMatTx=${features.maxMaterialsPerTransaction}"
-                )
                 _capsEvents.tryEmit(CapsEvent.SimulatorFeaturesReceived(features))
                 features
-            }
-        } catch (e: CancellationException) {
-            throw e
         } catch (_: Exception) {
             null
-        }
-    }
-
-    /**
      * Fetches glTF 2.0 / PBR material entries by material UUID(s) from the negotiated `RenderMaterials`
      * HTTP capability via POST, parses LLSD / `"Zipped"` / glTF 2.0 JSON definitions, and emits
      * [CapsEvent.RenderMaterialsUpdated].
-     */
     suspend fun fetchRenderMaterials(
         materialIds: Collection<UUID>
     ): Map<UUID, com.example.linkpoint.scene.FaceMaterialParams> = withContext(Dispatchers.IO) {
         val uniqueIds = materialIds.filter { it != UUID(0L, 0L) }.distinct()
         if (uniqueIds.isEmpty()) return@withContext emptyMap()
         val url = capabilities["RenderMaterials"] ?: return@withContext emptyMap()
-
         val reqLlsd = buildRenderMaterialsRequestLlsd(uniqueIds)
         val reqXml = LlsdCodec.toXml(reqLlsd)
-        val req = Request.Builder()
-            .url(url)
-            .header("User-Agent", XmlRpcLoginClient.VIEWER_USER_AGENT)
             .header("Accept", "application/llsd+xml, application/llsd+binary, application/json, text/xml, */*")
             .post(reqXml.toRequestBody(LLSD_XML_MEDIA))
-            .build()
-
-        try {
-            httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@withContext emptyMap()
                 val rawBytes = resp.body?.bytes() ?: return@withContext emptyMap()
                 if (rawBytes.isEmpty()) return@withContext emptyMap()
-                val contentType = resp.header("Content-Type").orEmpty().lowercase()
                 val prefix = String(rawBytes, 0, minOf(rawBytes.size, 24), Charsets.ISO_8859_1).trimStart()
                 val parsedLlsd = when {
                     contentType.contains("binary") || prefix.startsWith("<? llsd/binary") ->
-                        LlsdCodec.parseBinary(rawBytes)
                     contentType.contains("json") || (prefix.startsWith("{") && prefix.contains("\"")) ->
                         LlsdCodec.parseJson(String(rawBytes, Charsets.UTF_8))
                     prefix.startsWith("{") || prefix.startsWith("[") ->
-                        LlsdCodec.parseBinary(rawBytes)
                     else ->
-                        LlsdCodec.parseXml(String(rawBytes, Charsets.UTF_8))
-                }
                 val materials = parseRenderMaterialsResponse(parsedLlsd)
                 if (materials.isNotEmpty()) {
                     _capsEvents.tryEmit(CapsEvent.RenderMaterialsUpdated(materials))
-                }
                 materials
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
             emptyMap()
-        }
-    }
-
     suspend fun fetchRenderMaterial(materialId: UUID): com.example.linkpoint.scene.FaceMaterialParams? =
         fetchRenderMaterials(listOf(materialId))[materialId]
-
     internal fun setCapabilityUrlForTesting(name: String, url: String) {
         capabilities[name] = url
     }
 
     fun hasCapability(name: String): Boolean = capabilities.containsKey(name)
 
+    fun registerCapabilityUrl(name: String, url: String) {
+        capabilities[name] = url
     internal fun dispatchCapsEventForTest(message: String, body: LlsdValue) {
         dispatchCapsEvent(message, body)
     }
@@ -1926,114 +1983,43 @@ class CapabilityManager(
                                 fromName = sessionEvent.fromName,
                                 chatMessage = sessionEvent.chatMessage
                             )
-                        )
-                    }
-                }
                 true
-            }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
             false
-        }
-    }
-
     suspend fun startGroupChatSession(sessionId: UUID): Boolean =
         requestChatSession(SocialProtocolPackets.ChatSessionRequestMethod.StartSession, sessionId)
-
     suspend fun acceptGroupChatInvitation(sessionId: UUID): Boolean =
         requestChatSession(SocialProtocolPackets.ChatSessionRequestMethod.AcceptInvitation, sessionId)
-
-    /**
      * Invokes the Second Life `AcceptFriendship` HTTP capability (`?transaction=<imSessionId>`
      * with LLSD XML `POST`) when granted by the region. Returns `false` when the capability is
      * absent (e.g. OpenSimulator) or fails so callers automatically fall back to UDP `0xFFFF0129`.
-     */
     suspend fun acceptFriendship(
         transactionId: UUID,
         fromAgentId: UUID? = null,
         callingCardFolderId: UUID = UUID(0L, 0L),
         agentName: String = ""
-    ): Boolean = withContext(Dispatchers.IO) {
         val baseUrl = capabilities["AcceptFriendship"]?.takeIf { it.isNotBlank() } ?: return@withContext false
         val targetUrl = SocialProtocolPackets.buildFriendshipCapabilityUrl(
             baseUrl = baseUrl,
             transactionId = transactionId,
             fromAgentId = fromAgentId,
             agentName = agentName
-        )
         val xmlPayload = LlsdCodec.toXml(
             SocialProtocolPackets.buildAcceptFriendshipLlsd(
-                transactionId = transactionId,
-                fromAgentId = fromAgentId,
                 callingCardFolderId = callingCardFolderId
-            )
-        )
-        val req = Request.Builder()
             .url(targetUrl)
-            .header("User-Agent", XmlRpcLoginClient.VIEWER_USER_AGENT)
-            .header("Accept", "application/llsd+xml, text/xml")
-            .post(xmlPayload.toRequestBody(LLSD_XML_MEDIA))
-            .build()
-        try {
-            httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@withContext false
                 SocialProtocolPackets.parseFriendshipCapabilityResponse(resp.body?.string().orEmpty())
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            false
-        }
-    }
-
-    /**
      * Invokes the Second Life `DeclineFriendship` HTTP capability (`?transaction=<imSessionId>`
-     * with LLSD XML `POST`) when granted by the region. Returns `false` when the capability is
      * absent (e.g. OpenSimulator) or fails so callers automatically fall back to UDP `0xFFFF012A`.
-     */
     suspend fun declineFriendship(
-        transactionId: UUID,
-        fromAgentId: UUID? = null
-    ): Boolean = withContext(Dispatchers.IO) {
         val baseUrl = capabilities["DeclineFriendship"]?.takeIf { it.isNotBlank() } ?: return@withContext false
-        val targetUrl = SocialProtocolPackets.buildFriendshipCapabilityUrl(
-            baseUrl = baseUrl,
-            transactionId = transactionId,
-            fromAgentId = fromAgentId
-        )
-        val xmlPayload = LlsdCodec.toXml(
             SocialProtocolPackets.buildDeclineFriendshipLlsd(
-                transactionId = transactionId,
-                fromAgentId = fromAgentId
-            )
-        )
-        val req = Request.Builder()
-            .url(targetUrl)
-            .header("User-Agent", XmlRpcLoginClient.VIEWER_USER_AGENT)
-            .header("Accept", "application/llsd+xml, text/xml")
-            .post(xmlPayload.toRequestBody(LLSD_XML_MEDIA))
-            .build()
-        try {
-            httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@withContext false
-                SocialProtocolPackets.parseFriendshipCapabilityResponse(resp.body?.string().orEmpty())
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            false
-        }
-    }
-
     internal fun dispatchCapsEventForTesting(message: String, body: LlsdValue) {
-        dispatchCapsEvent(message, body)
-    }
-
     internal fun dispatchEventQueuePayloadForTesting(llsd: LlsdValue) {
         llsd["events"].asList().forEach { evt ->
             dispatchCapsEvent(evt["message"].asString(), evt["body"])
-        }
     }
 
     fun getCapabilityUrl(name: String): String? = capabilities[name]

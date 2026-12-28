@@ -48,23 +48,37 @@ sealed class LlsdValue {
         else -> default
     }
 
+    fun asLong(default: Long = 0L): Long = when (this) {
+        is Binary -> {
+            if (bytes.isEmpty()) {
+                default
+            } else {
+                var result = 0L
+                for (i in 0 until minOf(8, bytes.size)) {
+                    result = (result shl 8) or (bytes[i].toLong() and 0xFFL)
+                }
+                result
+            }
+        }
     /**
      * Extracts a 64-bit integer value, supporting Second Life's 8-byte Big-Endian `LlsdValue.Binary`
      * encoding of `U64` values (such as `RegionHandle` in `TeleportFinish` and `CrossedRegion`),
      * as well as `LongVal`, `IntVal`, `Real`, and numeric `Str` representations.
      */
-    fun asLong(default: Long = 0L): Long = when (this) {
         is Binary -> when {
             bytes.size >= 8 -> ByteBuffer.wrap(bytes, 0, 8).order(ByteOrder.BIG_ENDIAN).long
             bytes.size == 4 -> ByteBuffer.wrap(bytes, 0, 4).order(ByteOrder.BIG_ENDIAN).int.toLong() and 0xFFFFFFFFL
             else -> default
-        }
         is LongVal -> value
         is IntVal -> value.toLong()
         is Real -> value.toLong()
         is Str -> {
             val trimmed = value.trim()
-            trimmed.toLongOrNull() ?: trimmed.toULongOrNull()?.toLong() ?: default
+            if (trimmed.startsWith("0x", ignoreCase = true)) {
+                trimmed.substring(2).toULongOrNull(16)?.toLong() ?: default
+            } else {
+                trimmed.toLongOrNull() ?: trimmed.toULongOrNull()?.toLong() ?: default
+            }
         }
         is Bool -> if (value) 1L else 0L
         else -> default
@@ -192,6 +206,11 @@ sealed class LlsdValue {
 
 object LlsdCodec {
     private val ZERO_UUID = UUID(0L, 0L)
+
+    fun u64ToBinary(value: Long): LlsdValue.Binary {
+        val bytes = ByteBuffer.allocate(8).order(ByteOrder.BIG_ENDIAN).putLong(value).array()
+        return LlsdValue.Binary(bytes)
+    }
 
     fun toXml(value: LlsdValue): String {
         val sb = StringBuilder(256)
